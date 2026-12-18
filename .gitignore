@@ -1,0 +1,25 @@
+# What a build makes, and what must never be committed: keys, console dumps, games.
+/build_switch/
+__pycache__/
+*.pyc
+*.log
+*.nro
+*.nxm
+otp.bin
+seeprom.bin
+boot9.bin
+boot11.bin
+seeddb.bin
+aes_keys.txt
+aes_keys.bin
+keys.txt
+prod.keys
+title.keys
+movable.sed
+*.3ds
+*.cci
+*.cia
+*.cxi
+*.app
+# (uam's runtime library for the Switch 2 is committed as an object)
+!/third_party/uam2rt/uam2rt.o

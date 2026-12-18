@@ -1,0 +1,67 @@
+# Get started
+
+> [!IMPORTANT]
+> Use dumps of games you own, made by you. No game, key or console file is part of this project.
+
+## 1. The program
+
+Copy `toronja-loader.nro` to `/switch/toronja-loader/` on the Switch's card. There is one file for the Switch and another
+for the Switch 2.
+
+## 2. Your games
+
+Copy them to **`/3ds-nx/roms/`**. These are looked in too, three folders deep:
+
+| Folder | |
+|---|---|
+| `/3ds-nx/roms` | The usual one |
+| `/roms/3ds`, `/roms/n3ds`, `/3ds`, `/cias` | Used by other programs |
+| The ones in `/3ds-nx/folders.txt` | Yours: add one from the list with **−  Folders** (the card or a USB drive) |
+
+Files taken: `.3ds`, `.cci`, `.cxi` and `.cia`. A game's update and DLC are `.cia` files in any of those folders; they
+are matched to their game by themselves ([Updates and DLC](Updates-and-DLC.md)). The file's name doesn't matter.
+
+## 3. Play
+
+Open the Homebrew menu **with full memory** (hold R while opening a game, not from the album), start Toronja Loader and
+choose a game.
+
+| Button | In the list |
+|---|---|
+| A | Start the game |
+| X | Its options: update, DLC, mods, 16:9, installing |
+| Y | Look at the card again |
+| − | Folders: the card or a USB drive |
+| + | Leave |
+
+The first time, the game is prepared: seconds, up to about a minute for the largest ones on a Switch. Then a screen with
+the game's settings, and the game. Inside the game, **+ and − together** open the menu.
+
+## Optional: the files from your 3DS
+
+With **decrypted** games, the program starts and plays without anything else. A few files from your own 3DS make it
+complete, and they are worth getting once:
+
+| What | What it is for | Without it |
+|---|---|---|
+| The 3DS's system files (the shared font, the Mii data and a few more) | Games draw their text and Miis with them | An open stand-in is used: the game starts, with another typeface and plainer Miis |
+| Its keys (`boot9.bin` and others) | Playing **encrypted** games, updates and DLC (yellow in the list) | Encrypted files can't be opened. Decrypted ones need no key |
+| `seeddb.bin` | Encrypted games bought in the eShop from 2015 on | Those games ask for their seed |
+
+One GodMode9 script gets all of them:
+
+1. Take `3ds-nx-keys.gm9` (the program leaves it at `/3ds-nx/3ds-nx-keys.gm9` on the Switch's card; there is one in
+   Spanish) and copy it to `/gm9/scripts/` on the **3DS's** card.
+2. On the 3DS, open GodMode9 (hold START while turning it on), HOME, `Scripts`, `3ds-nx-keys`. It only reads the console.
+3. Copy the `3ds-nx` folder it makes to the root of the **Switch's** card.
+
+The Switch's own `prod.keys` is **not** needed to play: only for [an icon in the HOME menu](HOME-menu-icon.md).
+
+They are your console's own files: don't share them. More about each: [3DS system files](System-files.md),
+[Encrypted games](Encrypted-games.md).
+
+## Next
+
+- [What works](Features.md): every feature, and where saves, mods and cheats go.
+- [With the PC tool](PC-tool.md): layouts of your own, shaders made ahead, saves.
+- [Problems](Problems.md): what each message means.

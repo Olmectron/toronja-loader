@@ -1,0 +1,35 @@
+# 3ds-nx: copies to the SD card, from your own 3DS, what the Switch needs to read encrypted games:
+# the boot ROM's keys, GodMode9's own key list, and the seeds of the games installed on this 3DS.
+# It only reads the console: nothing in it is changed.
+set PREVIEW_MODE "3ds-nx\n \nCopies the files that open\nencrypted games to\n0:/3ds-nx/keys"
+ask "Copy the files that open encrypted games\nto the SD card (0:/3ds-nx/keys)?\n \nThey come from your own 3DS: keep them private."
+set OUT 0:/3ds-nx/keys
+mkdir $[OUT]
+
+set ERRORMSG "boot9.bin can't be read.\nGodMode9 has to be started by boot9strap\nor fastbgame Z1S."
+cp -w -n M:/boot9.bin $[OUT]/boot9.bin
+set ERRORMSG "The files couldn't be copied."
+
+# the rest of the keys: GodMode9's list, and its program as it is in memory
+cp -w -n -o V:/aeskeydb.bin $[OUT]/aeskeydb.bin
+cp -w -n -o M:/arm9.mem $[OUT]/arm9.mem
+if find 0:/luma/payloads/GodMode9.firm NULL
+    cp -w -n -o 0:/luma/payloads/GodMode9.firm $[OUT]/GodMode9.firm
+end
+
+# the 3DS's own files that some games ask it for: its font, the Mii data, the bad-word list
+mkdir 0:/3ds-nx/system_archives
+cp -w -n -o 1:/title/0004009b 0:/3ds-nx/system_archives/0004009b
+cp -w -n -o 1:/title/000400db 0:/3ds-nx/system_archives/000400db
+
+# the seeds: the installed games', and a list put by hand for GodMode9
+set SEEDS "Seeds of this 3DS: none."
+if sdump -w seeddb.bin
+    cp -w -n 0:/gm9/out/seeddb.bin $[OUT]/seeddb.bin
+    set SEEDS "Seeds of this 3DS: copied."
+end
+if find 0:/gm9/support/seeddb.bin NULL
+    cp -w -n -o 0:/gm9/support/seeddb.bin $[OUT]/seeddb-support.bin
+end
+
+echo "Done.\n \n$[SEEDS]\n \nCopy the 3ds-nx folder\nof this card to the Switch's card,\nat the same place."

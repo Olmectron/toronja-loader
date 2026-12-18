@@ -1,0 +1,151 @@
+diff --git a/include/uam2rt.h b/include/uam2rt.h
+index a900942..d49f72a 100644
+--- a/include/uam2rt.h
++++ b/include/uam2rt.h
+@@ -31,6 +31,10 @@ void* uam2rt_compile_spirv(const uint32_t* words, size_t num_words, Uam2rtStage
+ 	const char* entrypoint, const Uam2rtSpecConst* spec, uint32_t num_spec,
+ 	size_t* out_size, char** out_log);
+ 
++// The same from GLSL 4.60 source, as the uam2 tool takes it (a library built with -Druntime-glsl=true).
++// One compile at a time: a second caller waits.
++void* uam2rt_compile_glsl(const char* source, Uam2rtStage stage, size_t* out_size, char** out_log);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/meson.build b/meson.build
+index 9e6baa2..c0c5cfc 100644
+--- a/meson.build
++++ b/meson.build
+@@ -10,6 +10,11 @@ add_global_arguments('-I' + meson.global_build_root(), language: 'c')
+ mesa_version = '26.3.0'
+ 
+ runtime = get_option('runtime')
++runtime_glsl = runtime and get_option('runtime-glsl')
++if runtime_glsl
++	# (Mesa's GLSL lexer uses LLONG_MAX with no header of its own for it: newlib's come in no other way)
++	add_global_arguments('-include', 'climits', language: 'cpp')
++endif
+ 
+ mesa_options = [
+ 	'nak-standalone=true',
+@@ -30,7 +35,7 @@ mesa_options = [
+ 
+ if runtime
+ 	mesa_options += [
+-		'opengl=false',
++		runtime_glsl ? 'opengl=true' : 'opengl=false',
+ 		'shader-cache=disabled',
+ 		'spirv-tools=disabled',
+ 		'zlib=disabled',
+@@ -61,7 +66,7 @@ mesa_incs = [
+ 	mesa.get_variable('inc_gallium_aux'),
+ ]
+ 
+-if runtime
++if runtime and not runtime_glsl
+ 	mesa_deps += declare_dependency(include_directories: mesa_incs)
+ else
+ 	mesa_deps += [
+diff --git a/meson.options b/meson.options
+index 5ef5943..5ff7354 100644
+--- a/meson.options
++++ b/meson.options
+@@ -1,2 +1,4 @@
+ option('runtime', type: 'boolean', value: false,
+ 	description: 'Build libuam2rt')
++option('runtime-glsl', type: 'boolean', value: false,
++	description: 'libuam2rt takes GLSL too (uam2rt_compile_glsl): Mesa\'s GLSL compiler goes in')
+diff --git a/source/compile.c b/source/compile.c
+index df789c8..e58d674 100644
+--- a/source/compile.c
++++ b/source/compile.c
+@@ -15,14 +15,14 @@ void uam2_init(void)
+ {
+ 	glsl_type_singleton_init_or_ref();
+ 	s_nak = nak_compiler_create(&uam2_t239_device);
+-#ifndef UAM2_RUNTIME
++#if !defined(UAM2_RUNTIME) || defined(UAM2_RUNTIME_GLSL)
+ 	uam2_glsl_init(nak_nir_options(s_nak));
+ #endif
+ }
+ 
+ void uam2_exit(void)
+ {
+-#ifndef UAM2_RUNTIME
++#if !defined(UAM2_RUNTIME) || defined(UAM2_RUNTIME_GLSL)
+ 	uam2_glsl_exit();
+ #endif
+ 	nak_compiler_destroy(s_nak);
+@@ -139,7 +139,7 @@ static bool compile_nir(nir_shader* nir, enum uam2_stage stage, bool dump_asm, s
+ 	return true;
+ }
+ 
+-#ifndef UAM2_RUNTIME
++#if !defined(UAM2_RUNTIME) || defined(UAM2_RUNTIME_GLSL)
+ bool uam2_compile_glsl(const char* source, enum uam2_stage stage, bool dump_asm, struct uam2_program* out,
+ 	struct uam2_log* log)
+ {
+diff --git a/source/meson.build b/source/meson.build
+index 7ba5acd..e07af0f 100644
+--- a/source/meson.build
++++ b/source/meson.build
+@@ -1,5 +1,12 @@
+ if runtime
+ 	uam2rt_api = ['uam2rt_init', 'uam2rt_exit', 'uam2rt_compile_spirv']
++	uam2rt_src = []
++	uam2rt_defs = ['-DUAM2_RUNTIME']
++	if runtime_glsl
++		uam2rt_api += 'uam2rt_compile_glsl'
++		uam2rt_src += files('glsl_frontend.cpp')
++		uam2rt_defs += '-DUAM2_RUNTIME_GLSL'
++	endif
+ 
+ 	uam2rt_link_args = ['-nostdlib', '-r', '-Wl,--force-group-allocation', '-Wl,--gc-sections']
+ 	foreach sym : uam2rt_api
+@@ -15,9 +22,9 @@ if runtime
+ 			'log.c',
+ 			'runtime.c',
+ 			't239.c',
+-		),
+-		c_args: mesa_args + '-DUAM2_RUNTIME',
+-		cpp_args: mesa_args + '-DUAM2_RUNTIME',
++		) + uam2rt_src,
++		c_args: mesa_args + uam2rt_defs,
++		cpp_args: mesa_args + uam2rt_defs,
+ 		include_directories: include_directories('../include'),
+ 		dependencies: mesa_deps,
+ 		link_args: uam2rt_link_args,
+diff --git a/source/runtime.c b/source/runtime.c
+index ded60b2..228a9a2 100644
+--- a/source/runtime.c
++++ b/source/runtime.c
+@@ -45,3 +45,28 @@ void* uam2rt_compile_spirv(const uint32_t* words, size_t num_words, Uam2rtStage
+ 		free(log.buf);
+ 	return dksh;
+ }
++
++#ifdef UAM2_RUNTIME_GLSL
++// Mesa's GLSL compiler keeps its state in globals (the context, the built-in functions): one compile at a time
++void* uam2rt_compile_glsl(const char* source, Uam2rtStage stage, size_t* out_size, char** out_log)
++{
++	struct uam2_log log = { 0 };
++	struct uam2_program prog;
++	void* dksh = NULL;
++	pthread_mutex_lock(&s_lock);
++	if (uam2_compile_glsl(source, (enum uam2_stage)stage, false, &prog, &log))
++	{
++		dksh = uam2_build_dksh(&prog, out_size);
++		if (!dksh)
++			uam2_logf(&log, "error: out of memory\n");
++		uam2_program_free(&prog);
++	}
++	pthread_mutex_unlock(&s_lock);
++
++	if (out_log)
++		*out_log = log.buf;
++	else
++		free(log.buf);
++	return dksh;
++}
++#endif
