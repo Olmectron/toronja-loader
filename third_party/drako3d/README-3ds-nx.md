@@ -35,3 +35,6 @@ result kept in the card's pack. An NRO built without that library leaves such a 
 
 Changed here: `dkImageLayoutInitialize` (`source/dk_image.cpp`, marked `3ds-nx patch 3`) gives images 6 to 8 rows tall blocks of one
 gob, as the texture unit reads them (`third_party/deko3d/README-3ds-nx.md`).
+
+`Swapchain` (`source/ampere/dk_swapchain.cpp`, `3ds-nx patch 4`) asks the display for a free slot of the layer before each present and
+before taking the last image off, as libounce's `cpu_window.c` does. 0.5.1 gives every image a fixed slot and never asks.

@@ -79,13 +79,11 @@ constexpr Renderer k_renderers[] = {
 #endif
     {"gl", false, "zink", "OpenGL  (on Vulkan)",
      "OpenGL by Zink on the console's Vulkan: for a game with problems in drako3d.", C_PRIMARY},
-    {"soft", true, "software", "CPU  (software)",
-     "The 3DS's own rules on the CPU, at 1x: slower, no GPU driver.", C_GREEN},
 };
 #ifdef RENDERER_BOTH
-constexpr const char *k_saved_note = "drako3d: the GPU directly, the best choice; zink: OpenGL through Vulkan; software: the CPU, slower";
+constexpr const char *k_saved_note = "drako3d: the GPU directly, the best choice; zink: OpenGL through Vulkan";
 #else
-constexpr const char *k_saved_note = "zink: the GPU, faster; software: the CPU, slower, no GPU driver";
+constexpr const char *k_saved_note = "zink: OpenGL through Vulkan";
 #endif
 #else
 constexpr Renderer k_renderers[] = {
@@ -152,9 +150,15 @@ void set_option(const char *key, const char *val, Saved &s, Options &o) {
     else if (!strcmp(key, "save_slot")) { if (v >= 1 && v <= 9) o.save_slot = v; }
     else if (!strcmp(key, "local_play")) { if (v >= 0 && v <= 2) o.local_play = v; }
     else if (!strcmp(key, "one_eye")) o.one_eye = v != 0;
-    else if (!strcmp(key, "l3_action")) { if (v >= 0 && v <= 3) o.l3_action = v; }
-    else if (!strcmp(key, "r3_action")) { if (v >= 0 && v <= 3) o.r3_action = v; }
+    else if (!strcmp(key, "l3_action")) { if (v >= 0 && v <= 5) o.l3_action = v; }
+    else if (!strcmp(key, "r3_action")) { if (v >= 0 && v <= 5) o.r3_action = v; }
     else if (!strcmp(key, "pointer_stick")) { if (v == 0 || v == 1) o.pointer_stick = v; }
+    else if (!strcmp(key, "buttons")) o.buttons.read(val);
+    else if (!strcmp(key, "combos")) o.combos.read(val);
+    else if (!strcmp(key, "sleep_lid")) o.sleep_lid = v != 0;
+    else if (!strcmp(key, "overlay_size")) { if (v >= 15 && v <= 50) o.overlay.size = v; }
+    else if (!strcmp(key, "overlay_opacity")) { if (v >= 10 && v <= 100) o.overlay.opacity = v; }
+    else if (!strcmp(key, "overlay_corner")) { if (v >= 0 && v <= 3) o.overlay.corner = v; }
     else if (!strcmp(key, "second_core")) o.second_core = v == 0 || v == 1 ? v : -1;
     else if (!strcmp(key, "fast_loads")) { if (v >= 0 && v <= 3) o.fast_loads = v; }
     else if (!strcmp(key, "new_3ds")) o.new_3ds = v != 0;
@@ -263,8 +267,16 @@ void write_saved(const char *game, const Saved &s, const Options &o) {
         fprintf(f, "# advanced: 1 draws the top screen once a frame in a game that draws it for both eyes (faster; the picture is the same)\n"
                    "one_eye = %d\n", o.one_eye);
         fprintf(f, "# controls: what a click of the left stick (l3) and of the right one (r3) does: 0 nothing, 1 the pointer for the bottom\n"
-                   "# screen, 2 the next screen layout, 3 the menu; and the stick that moves the pointer: 0 the right one, 1 the left one\n"
+                   "# screen, 2 the next screen layout, 3 the menu, 4 the screens changed over, 5 the 3DS's lid; and the stick that moves the pointer: 0 the right one, 1 the left one\n"
                    "l3_action = %d\nr3_action = %d\npointer_stick = %d\n", o.l3_action, o.r3_action, o.pointer_stick);
+        fprintf(f, "# controls: the console's button for each of the 3DS's, A B X Y up down left right L R Start Select ZL ZR, by number in the\n"
+                   "# order A B X Y up down left right L R + - ZL ZR L3 R3 (0 to 15), each once\nbuttons = %s\n"
+                   "# and the buttons held together (a bit each, in that order; 0 none) for: the next layout, the screens changed over, the lid,\n"
+                   "# the pointer, the menu\ncombos = %s\n", o.buttons.text().c_str(), o.combos.text().c_str());
+        fprintf(f, "# the console put to sleep is the 3DS's lid closed, and woken, opened: 1 on, 0 off\nsleep_lid = %d\n", (int)o.sleep_lid);
+        fprintf(f, "# the Overlay layout's small screen: its width in per cent of the picture's (15 to 50), its opacity (10 to 100), its corner\n"
+                   "# (0 bottom right, 1 bottom left, 2 top left, 3 top right)\noverlay_size = %d\noverlay_opacity = %d\noverlay_corner = %d\n",
+                o.overlay.size, o.overlay.opacity, o.overlay.corner);
         fprintf(f, "# the threads of the 3DS's second core run beside the first's, as on a 3DS (objects missing for a moment at a change of\n"
                    "# area): 1 on, 0 off, -1 the game's own choice (its render.txt)\nsecond_core = %d\n", o.second_core);
         fprintf(f, "# loads: 0 as long as on a 3DS, 1 twice as fast, 2 four times, 3 the fastest (a game may misbehave with it)\n"
@@ -1179,6 +1191,7 @@ Options defaults() {
     o.local_play = 1;
     o.one_eye = 1;
     o.l3_action = 1, o.r3_action = 2, o.pointer_stick = 0;
+    o.buttons = {}, o.combos = {}, o.overlay = {}, o.sleep_lid = true;
     o.second_core = -1, o.second_core_game = true;
     o.fast_loads = default_fast_loads >= 0 && default_fast_loads <= 3 ? default_fast_loads : 0;
     o.new_3ds = 0;

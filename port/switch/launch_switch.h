@@ -1,5 +1,7 @@
 // launch_switch.cpp: the screen before the game starts, and each game's own options (sdmc:/3ds-nx/launch/<game>.txt)
 #pragma once
+#include "controls_switch.h"
+#include "layouts_switch.h"
 
 namespace launch {
 // Every option the two menus show (this screen and the in-game one) is the game's own, kept in sdmc:/3ds-nx/launch/<game>.txt. A key a
@@ -36,8 +38,13 @@ struct Options {
     // The top screen drawn once a frame when the game draws it for each eye (gsp.cpp's one eye): 0 as the game does, 1 one eye.
     int one_eye;
     // What a click of each stick does while playing: 0 nothing, 1 the pointer for the bottom screen on and off, 2 the next screen
-    // layout, 3 the menu. And the stick that moves the pointer while it is on: 0 the right one, 1 the left one.
+    // layout, 3 the menu, 4 the screens changed over, 5 the 3DS's lid closed or opened. And the stick that moves the pointer while it
+    // is on: 0 the right one, 1 the left one.
     int l3_action, r3_action, pointer_stick;
+    controls::Map buttons;    // the console's button that gives each of the 3DS's
+    controls::Combos combos;  // the buttons held together that do each of controls::Action
+    bool sleep_lid = true;     // the console put to sleep is the 3DS's lid closed: sleep_switch.h
+    layouts::Overlay overlay;  // the Overlay layout's small screen
     // The threads of the 3DS's second core run beside the first's, as on a 3DS (kernel.cpp's beside): -1 the game's own choice, 0 off,
     // 1 on. Applies at once. in: second_core_game, the game's own choice (its render.txt).
     int second_core;

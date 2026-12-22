@@ -148,8 +148,11 @@ struct Ptm : Service {
     using Service::Service;
     void handle(IPC &ipc) override {
         switch (ipc.cmd()) {
+        case 0x0006:  // GetShellState: 1 open
+            ipc.ok(2);
+            ipc.set(2, lid_closed() ? 0 : 1);
+            break;
         case 0x0005:  // GetAdapterState
-        case 0x0006:  // GetShellState (open)
         case 0x0008:  // GetBatteryChargeState
             ipc.ok(2);
             ipc.set(2, 1);
@@ -202,9 +205,19 @@ struct Ac : Service {
             ipc.static_desc(2, 0, 0x200);
             break;
         }
-        case 0x0004:  // ConnectAsync
+        // The event is the word after the process id's two and its own descriptor (4). It was looked for one word on, in the configuration's
+        // descriptor: never signalled, so a game that tries to go online at its start waited for ever on a black screen (2026-12-20).
+        case 0x0004:  // ConnectAsync(process id, event, configuration)
+        case 0x0008:  // CloseAsync(process id, event)
             ipc.ok();
-            if (auto ev = get<Event>(ipc[5])) ev->signal();
+            if (auto ev = get<Event>(ipc[4])) ev->signal();
+            break;
+        case 0x0009:  // GetCloseResult
+        case 0x0024:  // AddDenyApType
+        case 0x002D:  // SetRequestEulaVersion
+        case 0x0030:  // RegisterDisconnectEvent: there is no connection to lose
+        case 0x0040:  // SetClientVersion
+            ipc.ok();
             break;
         case 0x0005:  // GetConnectResult
             ipc.result(0xE0A09D2E);  // not connected

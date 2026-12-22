@@ -289,6 +289,7 @@ static u64 gs_fnv(u64 h, u32 w) {
 
 // the native program for this code at this entry, or none (remembered per decoded program and entry)
 const gs_native *gs_native_find(const ShaderProgram *p, const ShaderSetup &s, u32 entry) {
+    if (!&gs_native_count || !gs_native_count) return nullptr;
     static std::vector<std::pair<std::pair<const ShaderProgram *, u32>, const gs_native *>> known;
     for (const auto &k : known)
         if (k.first.first == p && k.first.second == entry) return k.second;
@@ -351,16 +352,28 @@ void gs_native_emit(void *ctx, unsigned vid, unsigned prim, unsigned wind) {
     if (timed) vtx_cpu.geometry_emit_ms += (now_ms() - t0) * 16;
 }
 
+bool gs_unit_fresh;  // in a draw's runs after its first: the unit has the uniforms, but for the vertices a fixed primitive comes in
+void gs_jit_emit(ShaderUnit &u) {
+    if (Emitter *e = u.emitter) gs_native_emit(&u, e->vertex_id, e->prim_emit, e->winding);
+    else u.out_bank ^= 16;
+}
+
 void gs_run() {
     const ShaderProgram *p = shader_get_program(g.gs);
-    shader_copy_uniforms(g.gs_unit, g.gs);
+    if (!gs_unit_fresh) shader_copy_uniforms(g.gs_unit, g.gs);  // (1.5 KB: with a run for each few vertices, it was a third of their time)
+    else if (gsp.end > gsp.begin) memcpy(&g.gs_unit.r[REG_UNI + gsp.begin], &g.gs.f[gsp.begin], (gsp.end - gsp.begin) * sizeof(V4));
     const u32 entry = g.regs[R::GS + R::SH_ENTRY] & 0xffff;
     const gs_native *fn = gs_native_find(p, g.gs, entry);
     ShaderUnit &u = g.gs_unit;
     const double t0 = kMeasure ? now_ms() : 0;
     if (!fn || !fn->fn((float (*)[4])u.r, &u.out_bank, (unsigned char *)u.cond, (const unsigned char *)g.gs.b, (const unsigned char (*)[4])g.gs.i, gs_native_emit, &u)) {
-        gs_mapped_ok = 0;
-        shader_run(p, u, g.gs, entry);
+        shader_jit_emit = gs_jit_emit;
+        if (const ShaderFn made = shader_jit(p, u, g.gs.b, g.gs.i, entry)) {
+            made(&u, g.gs.b, g.gs.i);
+        } else {
+            gs_mapped_ok = 0;
+            shader_run(p, u, g.gs, entry);
+        }
     }
     if (kMeasure) vtx_cpu.geometry_gs_ms += now_ms() - t0;
     g.gs.b[15] = true;
@@ -394,9 +407,10 @@ bool gs_run_shared(const V4 *vs_out, u32 n) {
     const u32 slots = gsp.end - gsp.begin, per = slots / gsp.vs_out_num;
     if (!per || per * gsp.vs_out_num != slots || n < per) return false;
     const ShaderProgram *p = shader_get_program(g.gs);
-    const gs_native *t = gs_native_find(p, g.gs, g.regs[R::GS + R::SH_ENTRY] & 0xffff);
-    if (!t || !t->independent || (g.gs_emitter.output_mask & ~t->outmask)) return false;
+    const u32 entry = g.regs[R::GS + R::SH_ENTRY] & 0xffff;
+    const gs_native *t = gs_native_find(p, g.gs, entry);
     const u32 runs = n / per;
+    if (!t || !t->independent || (g.gs_emitter.output_mask & ~t->outmask)) return false;
     constexpr u32 kRuns = 16;
     const u32 chunks = (runs + kRuns - 1) / kRuns;
     static std::vector<std::vector<GsPrim>> made;
@@ -558,6 +572,7 @@ struct DrawJob {
     OutMap m;
     const ShaderProgram *prog;
     u32 entry, outmask, in_maxi;
+    ShaderFn made;  // the program as native code, or none
     u64 in_map;
     V4 f[96];
     bool b[16];
@@ -604,7 +619,7 @@ void shade_range(DrawJob &j, u32 begin, u32 end, u32 tid) {
     ShaderUnit &u = unit_for_job(tid, j);
     V4 in[16], buf[16];
     u32 k = begin;
-    if (shader_program_simd(j.prog)) {
+    if (!j.made && shader_program_simd(j.prog)) {
         ShaderUnit4 &u4 = *junits4[tid];
         if (fresh) {
             shader_unit4_reset(&u4);
@@ -640,7 +655,8 @@ void shade_range(DrawJob &j, u32 begin, u32 end, u32 tid) {
     for (; k < end; k++) {
         load_vertex(j.L, j.uniq[k], in, j.defaults);
         for (u32 a = 0; a <= j.in_maxi; a++) u.r[REG_IN + ((j.in_map >> (4 * a)) & 0xf)] = in[a];
-        shader_run(j.prog, u, j.b, j.iu, j.entry);
+        if (j.made) j.made(&u, j.b, j.iu);
+        else shader_run(j.prog, u, j.b, j.iu, j.entry);
         gather_outputs(u, j.outmask, buf);
         map_vertex(j.m, buf, j.outv[k]);
         if (!metal_active()) raster_prepare_vertex(*j.ds, j.outv[k], j.outsv[k], j.outcode[k]);
@@ -686,8 +702,17 @@ void vtx_finish_jobs() {
         j.outv.resize(nu);
         j.outsv.resize(nu);
         j.outcode.resize(nu);
+        j.made = nullptr;
+        if (nu) {
+            ShaderUnit &u = unit_for_job(0, j);
+            V4 in[16];
+            load_vertex(j.L, j.uniq[0], in, j.defaults);
+            for (u32 a = 0; a <= j.in_maxi; a++) u.r[REG_IN + ((j.in_map >> (4 * a)) & 0xf)] = in[a];
+            j.made = shader_jit(j.prog, u, j.b, j.iu, j.entry);
+        }
         for (u32 b = 0; b < nu; b += VCHUNK) shade_tasks.push_back({ji, b, std::min(nu, b + VCHUNK), {}});
     }
+    for (auto &p : junit_job) p = nullptr;  // (unit 0 tried each job's first vertex)
     parallel_for((u32)shade_tasks.size(), [&](u32 i, u32 tid) {
         Task &t = shade_tasks[i];
         shade_range(*jobs[t.job], t.begin, t.end, tid);
@@ -969,6 +994,14 @@ void vtx_draw(bool indexed) {
         d.ds = cur_ds;
     };
 #endif
+    auto vs_made = [&](u32 k) -> ShaderFn {  // the vertex program as native code, or none (shader_jit.h): tried on this draw's vertex k
+        if (k >= n) return nullptr;
+        ShaderUnit &u = unit_for(0);
+        V4 in[16];
+        load_vertex(L, idx_list[k], in);
+        load_inputs(u, R::VS, in);
+        return shader_jit(prog, u, g.vs.b, g.vs.i, entry);
+    };
     if (gsp.active) {
 #ifdef RECOMP_VS_LOG
         {
@@ -1085,19 +1118,25 @@ void vtx_draw(bool indexed) {
             if (vs_out.size() < (size_t)n * 16) vs_out.resize((size_t)n * 16);
             const double t0 = kMeasure ? now_ms() : 0;
             constexpr u32 kChunk = 64;
+            const ShaderFn made = vs_made(0);
             parallel_for((n + kChunk - 1) / kChunk, [&](u32 c, u32 tid) {
                 ShaderUnit &u = unit_for(tid);
                 V4 in[16];
                 for (u32 i = c * kChunk, e = std::min(n, i + kChunk); i < e; i++) {
                     load_vertex(L, idx_list[i], in);
                     load_inputs(u, R::VS, in);
-                    shader_run(prog, u, g.vs, entry);
+                    if (made) made(&u, g.vs.b, g.vs.i);
+                    else shader_run(prog, u, g.vs, entry);
                     gather_outputs(u, outmask, &vs_out[(size_t)i * 16]);
                 }
             });
             if (kMeasure) vtx_cpu.geometry_vs_ms += now_ms() - t0;
             if (!gs_run_shared(vs_out.data(), n))
-                for (u32 i = 0; i < n; i++) gs_submit_vertex(&vs_out[(size_t)i * 16]);
+                for (u32 i = 0; i < n; i++) {
+                    gs_submit_vertex(&vs_out[(size_t)i * 16]);
+                    gs_unit_fresh = gsp.mode == 2 && gsp.cur == gsp.begin;  // (it has just run)
+                }
+            gs_unit_fresh = false;
             return;
         }
         ShaderUnit &u = unit_for(0);
@@ -1139,10 +1178,12 @@ void vtx_draw(bool indexed) {
         setup_outmap(m);
         V4 in[16], buf[16];
         OutVertex v;
+        const ShaderFn made = vs_made(0);
         for (u32 i = 0; i < n; i++) {
             load_vertex(L, idx_list[i], in);
             load_inputs(u, R::VS, in);
-            shader_run(prog, u, g.vs, entry);
+            if (made) made(&u, g.vs.b, g.vs.i);
+            else shader_run(prog, u, g.vs, entry);
             gather_outputs(u, outmask, buf);
             map_vertex(m, buf, v);
             pa_submit(v);

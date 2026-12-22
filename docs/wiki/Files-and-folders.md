@@ -6,6 +6,7 @@
 |---|---|
 | `/3ds-nx/roms` | The usual one |
 | `/roms/3ds`, `/roms/n3ds`, `/3ds`, `/cias` | Used by other programs, looked in too |
+| `/roms/nds`, `/roms/ds`, `/nds`, `/roms` | DS games only (`.nds`), two levels down |
 | `/3ds-nx/games` | What the program installed itself |
 | The ones in `/3ds-nx/folders.txt` | Yours |
 
@@ -23,7 +24,7 @@ folder = /backup/my 3ds games
 folder = usb:/3ds
 ```
 
-Files taken: `.3ds`, `.cci`, `.cxi` and `.cia`. Not taken: `.3dsx` (3DS homebrew), DSiWare, and files in a `.zip` or `.7z`.
+Files taken: `.3ds`, `.cci`, `.cxi` and `.cia`, and `.nds` for the DS's, in any of those folders. Not taken: `.3dsx` (3DS homebrew), DSiWare, and files in a `.zip` or `.7z`.
 
 On a FAT32 card a file can't be larger than 4 GB; no 3DS game is.
 

@@ -34,6 +34,10 @@ std::vector<u8> system_archive_file(u64 tid, const std::string &path);
 // a file of the game's RomFS by path ("/LayoutData/x.szs"), empty if missing
 std::vector<u8> romfs_file(const std::string &path);
 void apt_notify(u32 signal);
+void lid_set(bool closed);  // (host thread, lock not held) the 3DS's lid, as the game is told of it: apt.cpp
+bool lid_closed();          // (any thread)
+int play_coins();           // (host thread) the 3DS's Play Coins, which every game shares: fs.cpp
+bool set_play_coins(int n);  // false: the file can't be written now
 
 // cfg (languages.h has the rule)
 extern int g_system_language;  // the console's own language: the frontend sets it before the game starts (-1: none)

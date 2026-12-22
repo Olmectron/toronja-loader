@@ -4,6 +4,7 @@
 // .elf. Where the time of the frame goes when no part of the code measures itself: the GPU thread was busy 21 ms a frame in game K's
 // first level, 5 of them in gl_draw (2026-12-01). The threads register at their start whether it runs or not (a handle kept), so the
 // in-game menu's "Measure CPU" can start it and stop it while the game runs.
+#include <exception>
 #include <switch.h>
 
 #include <algorithm>
@@ -98,7 +99,13 @@ void register_current(const char *name) {
 void start() {
     if (running) return;
     running = true;
-    sampler = std::thread(sample_loop);
+    try {
+        sampler = std::thread(sample_loop);
+    } catch (const std::exception &e) {  // (no memory for its stack: the game is worth more than its samples)
+        running = false;
+        LOG("[prof] no thread to sample with: %s\n", e.what());
+        return;
+    }
     LOG("[prof] sampling the registered threads every 1 ms (anchor %llx)\n", (unsigned long long)(u64)&prof_anchor);
 }
 void stop() {

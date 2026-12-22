@@ -68,6 +68,7 @@ u32 service_request(std::shared_ptr<Session> s, Thread *t, Lock &lk) {
     t->in_service = s->service->name.c_str();
     t->in_cmd = cmd;
     s->service->handle(ipc);
+    note_request(s->service->name.c_str(), ipc);
     if (g_verbose && (ipc.word(1) & 0x80000000))
         LOG("[ipc] %s cmd %08x -> error %08x\n", s->service->name.c_str(), cmd, ipc.word(1));
     return RES_OK;
@@ -164,6 +165,7 @@ struct ErrF : Service {
                 calls += b;
                 n++;
             }
+            log_calls();
             // said first, as a console's screen shows only the start of the message; only for FS's "not found", the failure a missing archive gives
             if (const u64 tid = g_missing_system_archive; tid && code == 0xC8804478u)
 #ifdef RECOMP_UNIVERSAL

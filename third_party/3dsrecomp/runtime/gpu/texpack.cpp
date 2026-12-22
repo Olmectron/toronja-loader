@@ -401,6 +401,7 @@ void decode(TexRepl &r) {
     r.state.store(TexRepl::Ready, std::memory_order_release);
 }
 
+bool stopping;  // (q_mu)
 void thread_main(std::vector<std::string> dirs) {
     texpack_thread_started();
     const u64 t0 = now_ms();
@@ -421,7 +422,7 @@ void thread_main(std::vector<std::string> dirs) {
         TexRepl *r;
         {
             std::unique_lock<std::mutex> lk(q_mu);
-            q_cv.wait(lk, [] { return !queue.empty(); });
+            q_cv.wait(lk, [] { return !queue.empty() && !stopping; });
             r = queue.front();
             queue.pop_front();
         }
@@ -432,7 +433,7 @@ void thread_main(std::vector<std::string> dirs) {
 void enqueue(TexRepl *r) {
     {
         std::lock_guard<std::mutex> lk(q_mu);
-        if (queue.size() >= QUEUE_MAX) return;  // (asked again at its next draw)
+        if (stopping || queue.size() >= QUEUE_MAX) return;  // (asked again at its next draw)
         r->state.store(TexRepl::Queued, std::memory_order_relaxed);
         queue.push_back(r);
     }
@@ -457,6 +458,11 @@ void evict() {
 }
 
 }  // namespace
+
+void texpack_stop() {
+    std::lock_guard<std::mutex> lk(q_mu);
+    stopping = true;
+}
 
 u64 texpack_level_hash(const u8 *src, u32 w, u32 h, u32 fmt, bool new_hash) {
     static std::vector<u8> scratch;  // (the GPU thread's)

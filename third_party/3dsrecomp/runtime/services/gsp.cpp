@@ -234,11 +234,14 @@ volatile bool gx_hold;
 // pass leaves time for 60, 2026-12-09). Only the left buffer is ever shown here. So, when asked to (gsp_set_one_eye), once a game has
 // for 8 frames in a row sent the same colour buffer first to an LCD buffer the top screen shows and then to one it never shows, the draws into that
 // buffer between the two are left out, and the second transfer with them. The lists are still read, so the state they set is as the
-// game left it. A frame that doesn't end as expected (the transfer after the undrawn pass isn't the right eye's) stops it for 2 s.
+// game left it. A frame that doesn't end as expected (the transfer after the undrawn pass isn't the right eye's) is drawn after all
+// (eye_redraw) and the 8 frames are asked for again; one that can't be, or the fifth within 10 s, stops it for 2 s (eye_wrong).
 // Which pass comes first makes no difference: the one left out is the one that ends in the buffer never shown.
 // On for every game unless turned off, so it must not take for a second eye what isn't one:
 // - the two passes must be alike: at least 8 draws in the second, and neither more than twice the other (a copy of the finished
-//   picture for an effect has no draws of its own; a small extra pass has few);
+//   picture for an effect has no draws of its own; a small extra pass has few). A pass is counted from the last transfer
+//   out of any part of the buffer, not only from its start: one game draws the bottom screen in the middle of the same buffer, and its
+//   50 draws counted as the first eye's made no pair of a quiet place (89 draws and 39), where both eyes were then drawn (2026-12-20);
 // - the buffer never shown must not be read as a texture: one draw with a texture in it, and One eye is off until the game ends
 //   (a game that keeps the last picture for a blur or a screen within the screen).
 static struct {
@@ -261,6 +264,8 @@ static struct {
         u32 addr, size, sum;
     };
     std::vector<List> lists;
+    u64 wrong_at;  // passes left undrawn that weren't a second eye: when the first of the last few was, and how many
+    u32 wrong;
     bool exact;  // nothing but lists and transfers since the pass's first list: drawn again, it comes out as the game drew it
     u32 redrawn;
 } eye;
@@ -274,15 +279,15 @@ static u32 list_sum(u32 va, u32 size) {
 
 // The pass left undrawn wasn't the second eye's: its lists again, from the state they started from, every draw drawn this time,
 // and then the state as they left it. Not when anything else came between them (a fill, a copy) or a list changed since.
-static void eye_redraw() {
+static bool eye_redraw() {
     if (!eye.exact || eye.lists.empty()) {
         LOG("[gsp] one eye: that pass can't be drawn after all (%s): this frame lacks it\n", eye.lists.empty() ? "no lists" : "a fill or a copy between its lists");
-        return;
+        return false;
     }
     for (const auto &l : eye.lists)
         if (list_sum(l.addr, l.size) != l.sum) {
             LOG("[gsp] one eye: that pass can't be drawn after all (a list of it changed): this frame lacks it\n");
-            return;
+            return false;
         }
     gpu::keep_state(1);
     gpu::restore_state(0);
@@ -300,6 +305,17 @@ static void eye_redraw() {
     gpu::g_count_draws_color = counted;
     gpu::restore_state(1);
     if (eye.redrawn++ < 8) LOG("[gsp] one eye: the pass drawn after all (%zu lists)\n", eye.lists.size());
+    return true;
+}
+
+// After a wrong guess. It used to stop for 2 s each time: in one game every change of area could be one, and the 2 s of both eyes drawn
+// were a drop in speed at each (Switch 1, 2026-12-20). The frame itself is right when its pass could be drawn after all.
+static void eye_wrong(bool drawn) {
+    if (cur_frame >= eye.wrong_at + 600) eye.wrong_at = cur_frame, eye.wrong = 0;
+    const bool stop = ++eye.wrong > 4 || !drawn;
+    if (stop) eye.hold_until = cur_frame + 120, eye.wrong = 0;
+    eye.streak = 0;
+    LOG("[gsp] one eye: %s\n", stop ? "off for 2 s" : "goes on once 8 frames fit again");
 }
 void gsp_set_one_eye(bool on) { eye.on = on; }
 static bool g_new_3ds;
@@ -308,16 +324,19 @@ bool new_3ds() { return g_new_3ds; }
 
 // What a transfer's output is to the top screen: 1 the buffer it shows (the left eye's), 2 one it never shows: the right eye's, or one
 // that no LCD address seen so far is in (the game above gives the LCD its left buffer for both eyes while the slider is at 0, and
-// still fills a second one). 0 while too little has been seen to tell. (fb_mutex taken here)
+// still fills a second one). 0 while too little has been seen to tell, and for a buffer of the bottom screen's: a game that draws the top
+// screen and then the bottom one in the same colour buffer had the bottom taken for a second eye where both had about as many draws, and
+// left on its last picture (2026-12-20). (fb_mutex taken here)
 int gsp_eye_of(u32 out_paddr, u32 size) {
-    static std::vector<u32> shown;  // the left-eye addresses the top LCD has had
+    static std::vector<u32> had[2];  // the (left-eye) addresses each LCD has had
     std::lock_guard<std::mutex> lk(fb_mutex);
-    const auto &l = gsp.lcd[0];
-    for (int i = 0; i < 2; i++)
-        if (l.left[i] && std::find(shown.begin(), shown.end(), l.left[i]) == shown.end() && shown.size() < 32) shown.push_back(l.left[i]);
-    if (shown.empty()) return 0;
-    for (u32 a : shown)
-        if (a >= out_paddr && a - out_paddr < size) return 1;
+    for (int s = 0; s < 2; s++)
+        for (u32 a : gsp.lcd[s].left)
+            if (a && std::find(had[s].begin(), had[s].end(), a) == had[s].end() && had[s].size() < 32) had[s].push_back(a);
+    if (had[0].empty()) return 0;
+    for (int s = 0; s < 2; s++)
+        for (u32 a : had[s])
+            if (a >= out_paddr && a - out_paddr < size) return s ? 0 : 1;
     return 2;
 }
 
@@ -404,9 +423,8 @@ void gsp_process_gx() {
                     const bool alike = pass_draws >= 8 && pass_draws <= 2 * eye.first_draws && eye.first_draws <= 2 * pass_draws;
                     if (!alike) {
                         if (eye.skipping) {
-                            eye_redraw();
-                            LOG("[gsp] one eye: a pass of %u draws left undrawn after one of %u: not a second eye, off for 2 s\n", pass_draws, eye.first_draws);
-                            eye.hold_until = cur_frame + 120;
+                            LOG("[gsp] one eye: a pass of %u draws left undrawn after one of %u: not a second eye\n", pass_draws, eye.first_draws);
+                            eye_wrong(eye_redraw());
                         }
                         eye.streak = 0;
                     } else if (eye.skipping) {
@@ -428,13 +446,14 @@ void gsp_process_gx() {
                     eye.after_left = eye.skipping = false;
                 } else {
                     if (eye.skipping) {  // the pass left out wasn't the right eye's after all: drawn now, if it can be
-                        eye_redraw();
-                        LOG("[gsp] one eye: a pass left undrawn ended in a transfer %08x -> %08x, not the right eye's: off for 2 s\n", src, dst);
-                        eye.hold_until = cur_frame + 120;
+                        LOG("[gsp] one eye: a pass left undrawn ended in a transfer %08x -> %08x, not the right eye's\n", src, dst);
+                        eye_wrong(eye_redraw());
                     }
                     // (a transfer from another buffer in between is another screen's: the racing game sends the bottom screen's, the
                     // left eye's and the right eye's, each frame; only the same buffer sent twice with no second eye ends the run)
                     if (eye.after_left && src == eye.src) eye.streak = 0;
+                    // (another screen's picture out of the middle of the same buffer: its draws are no part of the next pass)
+                    if (eye.pair_src && src > eye.pair_src && src - eye.pair_src < (eye.dims & 0xffff) * (eye.dims >> 16) * 4) eye.mark = gpu::g_color_draws;
                     eye.after_left = eye.skipping = false;
                     if (which == 1) {
                         // (the draws counted are those into the buffer whose two passes were last seen, or with none seen yet this

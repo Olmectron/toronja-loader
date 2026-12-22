@@ -63,7 +63,7 @@ TOOLS = f'{DKP}/tools/bin/'
 PORTLIBS = f'{DKP}/portlibs/switch'  # switch-mesa, switch-libdrm_nouveau, switch-glad: OpenGL for gl_backend.cpp
 
 ARCH = ['-march=armv8-a+crc+crypto', '-mtune=cortex-a57', '-mtp=soft', '-fPIE']
-DEFS = ['-D__SWITCH__']
+DEFS = ['-D__SWITCH__'] + (['-DRECOMP_EMULATOR'] if os.environ.get('RECOMP_EMULATOR') == '1' else [])
 LIBDIRS = [f'-L{PORTLIBS}/lib', f'-L{LIBNX}/lib']
 TARGET = 'switch'
 BACKEND = 'gl'
@@ -445,9 +445,7 @@ def aac_decoder():
     (runtime/audio/dsp_core.cpp, pipe 3) is then port/aac/aac_ffmpeg.cpp, and games that speak through it (a role-playing game's voices
     are AAC) have their sound. Without it those sounds are silence, as before. Only its AAC decoder is linked (ff_aac_decoder, not
     FFmpeg's list of every codec). True when the library has it."""
-    if TARGET != 'switch':
-        return False
-    lib = f'{PORTLIBS}/lib/libavcodec.a'
+    lib = f'{PORTLIBS}/lib/libavcodec.a'  # (the same library on the Switch 2: plain AArch64 code over newlib)
     if not os.path.isfile(lib) or not os.path.isfile(f'{PORTLIBS}/lib/libavutil.a'):
         return False
     r = subprocess.run([A64 + 'nm' + EXE, '-g', '--defined-only', lib], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors='replace')
@@ -614,6 +612,42 @@ def one_nro_objects(objs, jobs):
     return [gl_new if o == gl_obj else o for o in objs] + [part, thunks_o]
 
 
+def ds_part(jobs):
+    """The DS's side of the NRO with no game inside: port/ds whole (its processors, its translator, its picture over deko3d or drako3d
+    and its sound), linked into one object (ld -r) where everything but ds_play is made local. port/switch/frontend_switch.cpp calls that
+    when the file chosen is a DS game's, before anything of the 3DS's runtime starts; nothing of either side can be taken for the other's,
+    not even the C++ templates or the GPU library both have."""
+    import build_ds as ds
+    base, work = f'{PORT}/ds', f'{WORK}/ds'
+    os.makedirs(work, exist_ok=True)
+    ds.TARGET = TARGET
+    inc = ['-DDS_DRAKO', f'-I{ROOT}/third_party/drako3d/compat', f'-I{ROOT}/third_party/drako3d/include'] if TARGET == 'switch2' else []
+    system = [a for d in ([f'{DKP}/portlibs/switch2/include'] if TARGET == 'switch2' else []) + [f'{LIBNX}/include'] for a in ('-isystem', d)]
+    flags = ARCH + ['-D__SWITCH__'] + (['-D__SWITCH2__'] if TARGET == 'switch2' else []) + inc + system + [
+        '-O2', '-g0', '-w', '-ffunction-sections', '-fno-strict-aliasing']
+    srcs = sorted(glob.glob(f'{base}/*.cpp')) + [f'{base}/switch/{f}.cpp' for f in ('main', 'present_dk', 'audio', 'overlay')]
+    cxx = [A64 + 'g++' + EXE, '-std=gnu++17'] + flags + ['-DDS_UNIVERSAL', '-DDS_JIT', '-DDS_LIBRARY']
+    items = [(s.replace('\\', '/'), f'{work}/' + os.path.relpath(s, base).replace('\\', '_').replace('/', '_') + '.o', cxx) for s in srcs]
+    items.append((ds.shaders(work), f'{work}/ds_shaders.c.o', [A64 + 'gcc' + EXE, '-std=gnu11'] + flags))
+    libs = [f'-L{LIBNX}/lib', '-ldeko3d']
+    if TARGET == 'switch2':
+        items += drako3d_items(f'{WORK}/{"drako3d" if BACKEND == "drako3d" else "dk/drako3d"}')  # (the 3DS's own objects of it, used twice)
+        libs = []
+    compile_all(items, jobs, 'DS')
+    objs, part = [o for _, o, _ in items], f'{work}/ds_part.o'
+    key = stamp(objs + libs)
+    if not (os.path.exists(part) and os.path.exists(part + '.cmd') and open(part + '.cmd').read() == key
+            and os.path.getmtime(part) >= max(os.path.getmtime(o) for o in objs)):
+        open(f'{work}/objs.rsp', 'w', newline='\n').write('\n'.join('"' + o + '"' for o in objs))
+        for cmd in ([A64 + 'ld' + EXE, '-r', '--force-group-allocation', '-o', f'{work}/ds_whole.o', f'@{work}/objs.rsp'] + libs,
+                    [A64 + 'objcopy' + EXE, '--keep-global-symbol=ds_play', f'{work}/ds_whole.o', part]):
+            r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
+            if r.returncode:
+                sys.exit(f'{os.path.basename(cmd[0])} failed:\n' + r.stdout[-3000:])
+        open(part + '.cmd', 'w').write(key)
+    return part
+
+
 def deko3d_items(obj_dir):
     """third_party/deko3d's sources with its CMakeLists.txt's flags. Its debug build (DEBUG: every call checked, what's wrong with one said
     through the debug callback, dkgl.cpp's dk_error) unless DK_RELEASE=1, as with devkitPro's libdeko3dd.a before"""
@@ -726,7 +760,7 @@ def link(name, objs):
     aac = ['-lavcodec', '-lavutil'] if any(o.endswith('aac_ffmpeg.cpp.o') for o in objs) else []
     # (port/switch/leave_switch.cpp: the calls a thread waits in, so the program can end them all and give the process back)
     wraps = [f'-Wl,--wrap={f}' for f in ('threadCreate', 'threadClose', 'condvarWaitTimeout', 'svcSleepThread', 'svcWaitSynchronization', '__nx_exit')]
-    cmd = [A64 + 'g++' + EXE, f'-specs={LIBNX}/switch.specs', '-g0'] + ARCH + wraps + ['-Wl,--gc-sections', f'@{rsp}'] + LIBDIRS + GL_LIBS + aac + (['-lz'] if UNIVERSAL else []) + [
+    cmd = [A64 + 'g++' + EXE, f'-specs={LIBNX}/switch.specs', '-g0'] + ARCH + wraps + ['-Wl,--gc-sections', f'@{rsp}'] + LIBDIRS + GL_LIBS + aac + (['-lz'] if UNIVERSAL else []) + (['-lkaihen'] if TARGET == 'switch2' else []) + [
                                                                            '-lnx', '-lm',
                                                                            f'-Wl,-Map,{out}/{name}.map', '-o', elf]
     # Nothing to link when the last link was of these objects, with this command and these libraries, and no object was compiled
@@ -1199,8 +1233,9 @@ def build_universal(jobs):
         objs = build_runtime(name, jobs)
         if ONE:
             objs = one_nro_objects(objs, jobs)
+        objs.append(ds_part(jobs))
     step_done('runtime compiled')
-    make_nro(name, link(name, objs), 'Toronja Loader', ROOT + '/tools/direct/icon.jpg', '0.2.1')
+    make_nro(name, link(name, objs), 'Toronja Loader', ROOT + '/tools/direct/icon.jpg', '0.3.0')
     step_done('linked, the NRO made')
 
 

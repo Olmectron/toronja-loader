@@ -21,6 +21,9 @@ Copy them to **`/3ds-nx/roms/`**. These are looked in too, three folders deep:
 Files taken: `.3ds`, `.cci`, `.cxi` and `.cia`. A game's update and DLC are `.cia` files in any of those folders; they
 are matched to their game by themselves ([Updates and DLC](Updates-and-DLC.md)). The file's name doesn't matter.
 
+**DS games** are `.nds` files, in those same folders or in `/roms/nds`. They are in the same list, marked **DS**, and need
+nothing from your 3DS: [DS games](DS-games.md).
+
 ## 3. Play
 
 Open the Homebrew menu **with full memory** (hold R while opening a game, not from the album), start Toronja Loader and

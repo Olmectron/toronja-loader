@@ -59,10 +59,12 @@ void unmap_image(u8 *to, u8 *from, u64 size) {
 }
 #else
 void unmap_image(u8 *to, u8 *from, u64 size) {
+    if (to == from) return;
     const Result rc = svcUnmapProcessCodeMemory(envGetOwnProcessHandle(), (u64)to, (u64)from, size);
     if (R_FAILED(rc)) LOG("[module] the game's code stays mapped: %08x\n", rc);
 }
 Result map_image(u8 *to, u8 *from, u64 size, const Range *r, u32 n, const char **what) {
+    if (to == from) return 0;
     const Handle self = envGetOwnProcessHandle();
     *what = "the process handle and calls hbloader gives";
     if (self == INVALID_HANDLE || !envIsSyscallHinted(0x73) || !envIsSyscallHinted(0x77))
@@ -149,7 +151,12 @@ bool load(const std::string &dir, std::string &why) {
 
     const u64 t2 = armGetSystemTick();
     virtmemLock();
-    u8 *const to = (u8 *)virtmemFindCodeMemory(size, 0x1000);
+    u8 *to = (u8 *)virtmemFindCodeMemory(size, 0x1000);
+#if defined RECOMP_EMULATOR && !defined __SWITCH2__
+    // A test build for a Switch emulator on the PC (RECOMP_EMULATOR=1 in build_switch.py's environment): it opens a NRO with no process
+    // handle to map code with, and runs what is in any memory. The code runs where it was read. A console refuses that.
+    if (envGetOwnProcessHandle() == INVALID_HANDLE) to = from;
+#endif
     if (!to) return virtmemUnlock(), free(from), why = "no address for the game's code", false;
     // the addresses, for where it is going to be (DT_RELR: an address, then bitmaps of the 63 words after it)
     u64 fixed = 0, *w = nullptr;

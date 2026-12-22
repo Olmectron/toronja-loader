@@ -118,6 +118,14 @@ void shader_unit_init(ShaderUnit &u, const ShaderSetup &s);  // zero regs, copy 
 void shader_copy_uniforms(ShaderUnit &u, const ShaderSetup &s);
 void shader_run(const ShaderProgram *p, ShaderUnit &u, const ShaderSetup &s, u32 entry);
 void shader_run(const ShaderProgram *p, ShaderUnit &u, const bool *b, const u8 (*i)[4], u32 entry);
+// The same by code made on the console (shader_jit.h; a Switch's build): what does it, or none, and the interpreter runs it. The GPU thread
+// asks for it, with a unit as the program would find it (the first times, the code and the interpreter are compared on copies of it); any
+// thread runs it, before the GPU thread asks again.
+typedef void (*ShaderFn)(ShaderUnit *u, const bool *b, const u8 (*i)[4]);
+ShaderFn shader_jit(const ShaderProgram *p, const ShaderUnit &u, const bool *b, const u8 (*i)[4], u32 entry);
+extern void (*shader_jit_emit)(ShaderUnit &u);
+void shader_jit_forget(const ShaderProgram *p);
+void shader_jit_close();
 // 4-wide SoA execution of four vertices (vertex shaders only). in/out are indexed
 // [lane][register]; only registers in inmask / outmask are transferred. Returns false if the
 // lanes diverged on a condition-code branch (or the program is unsupported): use shader_run().
@@ -452,6 +460,7 @@ struct GpuState {
 #endif
 };
 extern GpuState g;
+extern u32 list_serial;  // the command list being drawn: what a draw of it read from memory is the same for the next (gl_backend.cpp)
 
 // ---------------------------------------------------------------- module interfaces
 void ensure_init();
@@ -564,6 +573,7 @@ void metal_guest_written(u32 paddr, u32 size, bool definite = true);
 void metal_guest_prewrite(u32 paddr, u32 size);
 // write every GPU-only render-target change back to guest memory
 void metal_writeback_all();
+void metal_list_end();  // (a Switch's: gl_backend.cpp)
 // finish deferred work whose GPU part completed (called at the start of GPU operations)
 void metal_poll();
 // try to run a display transfer from a render target asynchronously (true: taken care of)

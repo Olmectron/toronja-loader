@@ -21,9 +21,10 @@
 // loop: letters and quads missing at random; whole with the CPU shading it, at 25 fps for 60: console, 2026-11-23). Each
 //     for (int itN = 0; itN <= uInt[K].x; itN++) { body }
 // becomes UNROLL copies of the body, each under "if (itN <= uInt[K].x)", the innermost loop first. A draw whose register K counts
-// further than that goes to the CPU (gl_draw). False: a loop this doesn't know how to write out.
-inline constexpr int UNROLL = 4;
-inline bool unroll_loops(std::string &s, std::vector<uint8_t> &ints) {
+// further than that gets a second form of the program, with UNROLL_MORE (gl_draw); past those too, the CPU shades it. False: a loop this
+// doesn't know how to write out.
+inline constexpr int UNROLL = 4, UNROLL_MORE = 16;
+inline bool unroll_loops(std::string &s, std::vector<uint8_t> &ints, int rounds = UNROLL) {
     for (;;) {
         const size_t at = s.rfind("for (int it");
         if (at == std::string::npos) return true;
@@ -41,7 +42,7 @@ inline bool unroll_loops(std::string &s, std::vector<uint8_t> &ints) {
         const std::string body = s.substr(open + 1, close - open - 1);
         if (body.find("break") != std::string::npos || body.find("continue") != std::string::npos) return false;
         std::string out = "{ int " + name + " = 0;\n";
-        for (int i = 0; i < UNROLL; i++) out += "if (" + name + " <= uInt[" + std::to_string(k) + "].x) {" + body + "}\n" + name + "++;\n";
+        for (int i = 0; i < rounds; i++) out += "if (" + name + " <= uInt[" + std::to_string(k) + "].x) {" + body + "}\n" + name + "++;\n";
         out += "}";
         s.replace(at, close + 1 - at, out);
         ints.push_back((uint8_t)k);
@@ -254,7 +255,7 @@ inline void dk_unused_inputs_out(std::string &glsl) {
         }
     }
 }
-inline std::string dk_vertex_glsl(std::string glsl, std::vector<uint8_t> &loop_ints, std::string *raw, uint32_t entry, uint64_t key) {
+inline std::string dk_vertex_glsl(std::string glsl, std::vector<uint8_t> &loop_ints, std::string *raw, uint32_t entry, uint64_t key, int rounds = UNROLL) {
     dk_unused_inputs_out(glsl);
     if (glsl.find("for (int it") != std::string::npos) {
         // (unroll_loops = 0 in sdmc:/3ds-nx/dkgl.txt leaves them to the CPU. The fatal error screen of the first start with a loop
@@ -263,14 +264,14 @@ inline std::string dk_vertex_glsl(std::string glsl, std::vector<uint8_t> &loop_i
             DK_TEXT_LOG("[gl] vertex program entry %u (%016llx) has a loop: the CPU shades it (deko3d)\n", entry, (unsigned long long)key);
             return std::string();
         }
-        if (!unroll_loops(glsl, loop_ints)) {
+        if (!unroll_loops(glsl, loop_ints, rounds)) {
             DK_TEXT_LOG("[gl] vertex program entry %u (%016llx) has a loop that isn't written out: the CPU shades it (deko3d)\n", entry,
                 (unsigned long long)key);
             loop_ints.clear();
             return std::string();
         }
         DK_TEXT_LOG("[gl] vertex program entry %u (%016llx): %zu loops written out, %d rounds each (deko3d)\n", entry, (unsigned long long)key,
-            loop_ints.size(), UNROLL);
+            loop_ints.size(), rounds);
     }
     // (every vertex program, not only the one with a loop: game K's particles, with tests on each vertex's data and no loop, came out
     // as squares and its battery white, and right with the CPU shading them, console, 2026-12-04)

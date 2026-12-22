@@ -43,6 +43,9 @@ void texpack_find(TexEntry &e, const u8 *p);
 // For a GPU backend about to upload an entry: its replacement when it's decoded (marked used), else nullptr (and queued for decoding).
 const TexRepl *texpack_acquire(TexRepl *r);
 
+// The game is closing: nothing more is decoded (a long queue kept the pack's thread at work past the time given to it)
+void texpack_stop();
+
 // For tests: a level's hash under either scheme (new: the guest bytes as they are; old: as Citra's decoder lays them out, linear)
 u64 texpack_level_hash(const u8 *src, u32 w, u32 h, u32 fmt, bool new_hash);
 

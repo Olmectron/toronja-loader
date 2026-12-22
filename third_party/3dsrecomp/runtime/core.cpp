@@ -693,6 +693,12 @@ static bool interpretable(u32 addr) {
 
 static const GuestEntry *lookup_cached(u32 addr);
 static void interp_run(CPU *c, u32) {
+    // (a program that switches stacks is all translated to bring every register up to date at each call: return points all over it)
+    static const bool all_safe = [] {
+        u32 points = 0;
+        for (u32 k = 0; k < guest_entry_count; k++) points += guest_entries[k].entry != 0;
+        return points > guest_entry_count / 2;
+    }();
     const u32 lr0 = c->r[14];
     u32 pc = c->pc;
     u64 steps = 0;
@@ -728,9 +734,19 @@ static void interp_run(CPU *c, u32) {
             rt_dispatch(c, 0);  // into recompiled code, as its tail (or what the dispatcher makes of the address)
             return;
         }
-        case INTERP_CALL:
+        case INTERP_CALL: {
+            // Recompiled code that follows the calling convention keeps r4-r11 and sp in its own variables and leaves stale ones in c->r
+            // (gen.py's KEEP), and everything here is read from c->r: they are put back. It shows by its sp, which a function that leaves
+            // the others stale has lowered; one that keeps to no convention brings all of them up to date, and what it hands back stays.
+            // A game of 2012 reached a function only a table without padding pointed at, and it returned to a float (2026-12-20).
+            u32 kept[10];
+            memcpy(kept, c->r + 4, sizeof kept);  // (r4 to r13)
             c->pc = next;
             rt_dispatch(c, 0);
+            if (c->pc == aux && c->r[13] != kept[9] && !all_safe) {
+                const u32 r12 = c->r[12];
+                memcpy(c->r + 4, kept, sizeof kept), c->r[12] = r12;
+            }
             if (__builtin_expect(c->pc != aux, 0)) {
                 // (as the generated code: the call went somewhere else. If it comes back here later, that is no new function)
                 std::lock_guard<std::mutex> lk(interp_m);
@@ -739,6 +755,7 @@ static void interp_run(CPU *c, u32) {
             }
             pc = aux;
             break;
+        }
         case INTERP_SVC:
             c->pc = next & ~1u;
             rt_svc(c, aux);

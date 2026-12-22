@@ -41,6 +41,9 @@
 #include "audio_iface.h"
 #include "cheats.h"
 #include "clocks_switch.h"
+#include "controls_switch.h"
+#include "sleep_switch.h"
+#include "process_switch.h"
 #include "frontend.h"
 #include "gpu_iface.h"
 #include "kernel.h"
@@ -50,6 +53,10 @@
 #include "loader.h"
 #include "service.h"
 #include "services/services.h"
+#include "gpu/texpack.h"
+namespace gpu {
+void shader_jit_close();  // shader_jit.h: the memory of the shaders made native on the console
+}
 #include "settings.h"
 #include "share_switch.h"
 #include "ui_switch.h"
@@ -71,6 +78,7 @@ void register_current(const char *name);
 #ifdef RECOMP_UNIVERSAL
 #include "game_module.h"
 #include "games_menu.h"
+#include "../direct/nds.h"
 #include "../direct/system_files.h"
 #include "usb_switch.h"
 #include "home_switch.h"
@@ -136,9 +144,13 @@ static struct {
     bool show_res = false;    // General > Show resolution: what the game is drawn at, under the frame rate
     bool show_stats = false;  // General > Show clocks and load: the CPU, GPU and memory clocks and how busy each is
     int log_level = LOG_NORMAL;  // the log (rt.h): the game's own option, Advanced > Log
-    // Controls: what a click of each stick does (0 nothing, 1 the pointer, 2 the next layout, 3 the menu) and the stick that moves the
-    // pointer (0 the right one, 1 the left one)
+    // Controls: what a click of each stick does (0 nothing, 1 the pointer, 2 the next layout, 3 the menu, 4 the screens changed over,
+    // 5 the 3DS's lid) and the stick that moves the pointer (0 the right one, 1 the left one)
     int l3_action = 1, r3_action = 2, pointer_stick = 0;
+    controls::Map buttons;
+    controls::Combos combos;
+    bool sleep_lid = true;  // the console's sleep is the lid closed
+    layouts::Overlay overlay;
     int fast_loads = 0;   // Advanced > Loads: fs.cpp's fast loads, 0 as on a 3DS to 3 the fastest
     bool one_eye = true;  // Advanced > One eye: the top screen's second pass left undrawn (gsp.cpp)
     int second_core = -1;  // Advanced > Second core (kernel.cpp's beside): -1 the game's own choice (its render.txt), 0 off, 1 on
@@ -420,6 +432,23 @@ static u32 map_buttons(u64 h, bool z_too) {
     return b;
 }
 
+// the pad's bits as controls_switch.h numbers the buttons, and back
+static constexpr u64 k_pad_bits[controls::BUTTONS] = {
+    HidNpadButton_A, HidNpadButton_B, HidNpadButton_X, HidNpadButton_Y, HidNpadButton_Up, HidNpadButton_Down, HidNpadButton_Left, HidNpadButton_Right,
+    HidNpadButton_L, HidNpadButton_R, HidNpadButton_Plus, HidNpadButton_Minus, HidNpadButton_ZL, HidNpadButton_ZR, HidNpadButton_StickL, HidNpadButton_StickR};
+static u32 pad_bits(u64 held) {
+    u32 b = 0;
+    for (int i = 0; i < controls::BUTTONS; i++)
+        if (held & k_pad_bits[i]) b |= 1u << i;
+    return b;
+}
+static u64 bits_pad(u32 bits) {
+    u64 h = 0;
+    for (int i = 0; i < controls::BUTTONS; i++)
+        if (bits >> i & 1) h |= k_pad_bits[i];
+    return h;
+}
+
 static s16 stick_axis(s32 v, float scale) {
     if (std::abs(v) < 3000) return 0;  // dead zone
     return (s16)std::clamp((int)lroundf(v * scale / JOYSTICK_MAX), -(int)scale, (int)scale);
@@ -509,9 +538,14 @@ enum MenuItem {
     M_SEARCH,  // the search of the game's memory, a view of its own in the Cheats section: the rows that follow
     M_S_TYPE, M_S_VALUE, M_S_FIRST, M_S_ANY, M_S_EQUAL, M_S_CHANGED, M_S_SAME, M_S_MORE, M_S_LESS, M_S_NEW,
     M_L3, M_R3, M_POINTER_STICK,  // Controls: each stick's click, and the pointer's stick
+    M_LID, M_SLEEP_LID, M_BUTTONS_BACK,  // Controls: the 3DS's lid, and every button back to its own
+    M_OVER_SIZE, M_OVER_OPACITY, M_OVER_CORNER,  // Screens: the Overlay layout's small screen, while that layout is the one shown
+    M_COINS,  // General: the 3DS's Play Coins
     M_COUNT
 };
 constexpr int M_R3_BASE = 1000;     // M_R3_BASE + n: layout n, in or out of R3's turn (as many rows as the game has layouts)
+constexpr int M_COMBO_BASE = 1100;  // + n: the combination of controls::Action n
+constexpr int M_BUTTON_BASE = 1200; // + n: what gives the 3DS's button n
 constexpr int M_CHEAT_BASE = 2000;  // + n: cheat n
 constexpr int M_PLACE_BASE = 10000; // + n: place n of the ones the search found
 enum MenuSection { S_GENERAL, S_GRAPHICS, S_SCREENS, S_CONTROLS, S_CHEATS, S_MULTIPLAYER, S_ADVANCED, S_COUNT };
@@ -527,10 +561,11 @@ static std::vector<u32> search_places;        // the first of the places found
 static const char *search_note;               // what went wrong with the last of it, or null
 static std::vector<int> menu_items(int section) {
     switch (section) {
-    case S_GENERAL: return {M_FPS, M_SHOW_RES, M_SHOW_STATS, M_LOADS, M_SHADER_BAR, M_LANGUAGE, M_RESTORE};
+    case S_GENERAL: return {M_FPS, M_SHOW_RES, M_SHOW_STATS, M_LOADS, M_SHADER_BAR, M_LANGUAGE, M_COINS, M_RESTORE};
     case S_GRAPHICS: return {M_RES_HANDHELD, M_RES_DOCKED, M_FSR, M_FPS60};
     case S_SCREENS: {
         std::vector<int> v = {M_LAYOUT};
+        if (layout_index == layouts::overlay_at()) v.insert(v.end(), {M_OVER_SIZE, M_OVER_OPACITY, M_OVER_CORNER});
         for (int i = 0; i < layouts::count(); i++) v.push_back(M_R3_BASE + i);
         return v;
     }
@@ -546,7 +581,13 @@ static std::vector<int> menu_items(int section) {
         for (int i = 0; i < cheats::count(); i++) v.push_back(M_CHEAT_BASE + i);
         return v;
     }
-    case S_CONTROLS: return {M_L3, M_R3, M_POINTER_STICK};
+    case S_CONTROLS: {
+        std::vector<int> v = {M_L3, M_R3, M_POINTER_STICK, M_LID, M_SLEEP_LID};
+        for (int i = 0; i < controls::ACTIONS; i++) v.push_back(M_COMBO_BASE + i);
+        for (int i = 0; i < controls::GAME_BUTTONS; i++) v.push_back(M_BUTTON_BASE + i);
+        v.push_back(M_BUTTONS_BACK);
+        return v;
+    }
     case S_MULTIPLAYER: return {M_SHARE, M_LOCAL_PLAY};
     case S_ADVANCED:
         return {M_SECOND_CORE, M_ONE_EYE, M_EFFECTS, M_VSHADERS, M_PRECISE, M_SHADER_WAIT, M_LOG_LEVEL, M_LOGFRAME,
@@ -565,6 +606,9 @@ static bool second_core_game = true;  // the 3DS's second core beside the first:
 static bool second_core_on() { return cfg.second_core < 0 ? second_core_game : cfg.second_core != 0; }
 static int precise_choice = -1;       // exact vertex depth: -1 the game's own choice, 0 off, 1 on (from the next start)
 static int precise_game = 1, precise_now = 1;  // the game's own choice (its render.txt), and the one this session runs with
+static std::atomic<int> combo_asked{-1};  // the controls::Action whose combination is being pressed for the menu (-1 none)
+static const char *combo_note;            // why the last one wasn't taken, or null (menu_m)
+static int coins = -1, coins_file = -1;   // the Play Coins as the menu has them, and as the file does (menu_m; written when it closes)
 static std::atomic<int> quit_left{0};  // + and - held: seconds left before the game closes (0: not shown)
 
 // ---------------------------------------------------------------- the recommended clocks
@@ -629,6 +673,12 @@ static std::string menu_value(int item) {
         return (cheats::held(search_places[i]) ? "held  " : "") + cheats::show(t, cheats::read(t, search_places[i]));
     }
     if (item >= M_CHEAT_BASE) return cheats::on(item - M_CHEAT_BASE) ? "On" : "Off";
+    if (item >= M_BUTTON_BASE) return std::string("< ") + controls::button_name(cfg.buttons.from[item - M_BUTTON_BASE]) + " >";
+    if (item >= M_COMBO_BASE) {
+        if (combo_asked == item - M_COMBO_BASE) return "press it now...";
+        const unsigned held = cfg.combos.held[item - M_COMBO_BASE];
+        return held ? controls::combo_name(held) : "None: press A";
+    }
     if (item >= M_R3_BASE) return r3_layouts >> (item - M_R3_BASE) & 1 ? "On" : "Off";
     char b[64];
     switch (item) {
@@ -685,9 +735,23 @@ static std::string menu_value(int item) {
     case M_FSR: return std::string("< ") + launch::fsr_name(cfg.fsr) + " >";
     case M_RESTORE: return restore_asked ? "press A again" : restored ? "done" : "press A";
     case M_L3: case M_R3: {
-        static const char *const k[4] = {"Nothing", "Bottom screen pointer", "Next screen layout", "This menu"};
-        return k[(item == M_L3 ? cfg.l3_action : cfg.r3_action) & 3];
+        const int b = item == M_L3 ? controls::L3 : controls::R3;
+        for (int i = 0; i < controls::GAME_BUTTONS; i++)
+            if (cfg.buttons.from[i] == b) return std::string("The game's ") + controls::game_button_name(i);
+        static const char *const k[6] = {"Nothing", "Bottom screen pointer", "Next screen layout", "This menu", "Swap the screens", "The 3DS's lid"};
+        return k[std::clamp(item == M_L3 ? cfg.l3_action : cfg.r3_action, 0, 5)];
     }
+    case M_LID: return kernel::lid_closed() ? "Closed" : "Open";
+    case M_SLEEP_LID: return cfg.sleep_lid ? "On" : "Off";
+    case M_BUTTONS_BACK: return cfg.buttons.changed() ? "press A" : "they are";
+    case M_OVER_SIZE: case M_OVER_OPACITY:
+        snprintf(b, sizeof b, "< %d%% >", item == M_OVER_SIZE ? cfg.overlay.size : cfg.overlay.opacity);
+        return b;
+    case M_OVER_CORNER: {
+        static const char *const k[4] = {"Bottom right", "Bottom left", "Top left", "Top right"};
+        return k[cfg.overlay.corner & 3];
+    }
+    case M_COINS: return coins < 0 ? "" : "< " + std::to_string(coins) + " >";
     case M_POINTER_STICK: return cfg.pointer_stick ? "Left stick" : "Right stick";
     case M_LOGFRAME: return frame_asked ? "asked" : "press A";
     case M_SHARE: {
@@ -711,7 +775,8 @@ static std::string menu_label(int item) {
         "Shader compile", "Log", "Show resolution", "Show clocks and load", "Local play", "Loads", "One eye (3D games)", "Second core",
         "Start screen shows", "New 3DS (C-stick)", "Frames in between", "Cheats", "Search the memory", "Kind of number", "Value",
         "Search: equal to the value", "Search: value not known", "Keep: equal to the value", "Keep: it changed", "Keep: it didn't change",
-        "Keep: it went up", "Keep: it went down", "New search", "Left stick click", "Right stick click", "Pointer moved with"};
+        "Keep: it went up", "Keep: it went down", "New search", "Left stick click", "Right stick click", "Pointer moved with",
+        "The 3DS's lid", "Console's sleep closes it", "Every button back to its own", "Small screen's size", "Small screen's opacity", "Small screen's corner", "Play Coins"};
     static_assert(sizeof k / sizeof *k == M_COUNT, "a name for each row");
     if (item >= M_PLACE_BASE) {
         char b[16];
@@ -720,6 +785,11 @@ static std::string menu_label(int item) {
         return b;
     }
     if (item >= M_CHEAT_BASE) return ui::plain_name(cheats::name(item - M_CHEAT_BASE), 60);
+    if (item >= M_BUTTON_BASE) return std::string("The 3DS's ") + controls::game_button_name(item - M_BUTTON_BASE);
+    if (item >= M_COMBO_BASE) {
+        static const char *const k[controls::ACTIONS] = {"Combo: next layout", "Combo: swap screens", "Combo: 3DS lid", "Combo: pointer", "Combo: this menu"};
+        return k[item - M_COMBO_BASE];
+    }
     if (item >= M_R3_BASE) return "On R3: " + layouts::at(item - M_R3_BASE).name;
     return k[item];
 }
@@ -729,6 +799,14 @@ static std::string menu_about(int item) {
     if (item >= M_CHEAT_BASE) {
         const char *p = cheats::problem(item - M_CHEAT_BASE);
         return p ? p : "Done at every frame while it is on. Turned off, the game keeps what it had last written.";
+    }
+    if (item >= M_BUTTON_BASE)
+        return "The button of this console that is that one for the game. Giving it one that another has makes the two change places. The "
+               "menus keep the usual ones.";
+    if (item >= M_COMBO_BASE) {
+        if (combo_note) return combo_note;
+        return "A: press the new one, a button or several held together (a stick's click too). X: none. The game no longer gets a button "
+               "that is alone here.";
     }
     if (item >= M_R3_BASE) return "Pressing the right stick goes through the layouts that are on here, one at each press.";
     switch (item) {
@@ -747,7 +825,18 @@ static std::string menu_about(int item) {
     case M_RESTORE: return "Puts every option of this game back as it was. Saves and cheats are not touched.";
     case M_L3: case M_R3:
         return "What a click of this stick does while playing: the pointer for the bottom screen on and off, the next screen layout, "
-               "this menu, or nothing.";
+               "this menu, the two screens in each other's place, the 3DS's lid closed or opened, or nothing.";
+    case M_LID:
+        return "For a game that asks for the 3DS to be closed. Most sleep while it is, as on a 3DS: open it again to go on. It can be given "
+               "to a stick's click or to buttons held together too.";
+    case M_SLEEP_LID:
+        return "Putting this console to sleep counts as closing the 3DS, and waking it as opening it. The game sees both when it goes on, "
+               "a second apart. The HOME menu doesn't count.";
+    case M_BUTTONS_BACK: return "Each of the 3DS's buttons on the one of the same name here; + is Start and - is Select.";
+    case M_OVER_SIZE: case M_OVER_OPACITY: case M_OVER_CORNER: return "The small screen of the Overlay layout. Touch works on it however faint it is.";
+    case M_COINS:
+        return "The 3DS's Play Coins, 300 at most: the same ones for every game. The change is kept when this menu closes; a game that is "
+               "already showing them may need to look again.";
     case M_POINTER_STICK:
         return "The stick that moves the pointer while it is on; ZR touches where it points. That stick doesn't reach the game meanwhile: "
                "the right one leaves the Circle Pad free.";
@@ -1033,10 +1122,23 @@ static void draw_hint(bool over_bar) {
 static void draw_toast() {
     const int l = toast_layout;
     if (l < 0 || l >= layouts::count() || g_frame >= toast_until) return;
-    const std::string name = layouts::at(l).name.substr(0, 40);
+    const std::string name = layouts::at(l).name.substr(0, 40) + (layouts::swapped() ? " (swapped)" : "");
     const int tw = (int)name.size() * 16 + 24;
     ov_rect(1280 - 8 - tw, 40, tw, 30, 0xb0000000u);
     ov_text(1280 - 8 - tw + 12, 47, name.c_str(), OV_TEXT);
+}
+
+// The lid closed, for as long as it is: a game that sleeps stands still, which nothing else would explain
+static void draw_lid() {
+    if (!kernel::lid_closed()) return;
+    const unsigned held = cfg.combos.held[controls::LID];
+    const char *const click = cfg.l3_action == 5 && !cfg.buttons.uses(controls::L3) ? "Left stick click"
+                              : cfg.r3_action == 5 && !cfg.buttons.uses(controls::R3) ? "Right stick click" : nullptr;
+    const std::string line[2] = {"The 3DS's lid is closed", held ? controls::combo_name(held) + " opens it" : click ? std::string(click) + " opens it"
+                                                                 : "To open it: + and - together, Controls"};
+    const int tw = (int)std::max(line[0].size(), line[1].size()) * 16 + 32;
+    ov_rect((1280 - tw) / 2, 8, tw, 58, 0xd0000000u);
+    for (int i = 0; i < 2; i++) ov_text((1280 - (int)line[i].size() * 16) / 2, 17 + i * 24, line[i].c_str(), OV_TEXT);
 }
 
 // the picture, again: the menu if it's open, the frame rate and the readings if they're asked for
@@ -1047,7 +1149,7 @@ static void build_overlay() {
         std::lock_guard<std::mutex> lk(menu_m);
         return menu_open;
     }();
-    if (!menu_shown) draw_hint(bar_shown), draw_toast();  // (first: under everything else)
+    if (!menu_shown) draw_hint(bar_shown), draw_toast(), draw_lid();  // (first: under everything else)
     if (cfg.show_fps && !menu_shown) {
         char b[24];
         if (gpu::gl_test_mode() >= 0) snprintf(b, sizeof b, "%u FPS  TEST %d", fps_shown.load(), gpu::gl_test_mode());
@@ -1207,6 +1309,7 @@ static void save_game_options() {
     o.second_core = cfg.second_core;
     o.fast_loads = cfg.fast_loads;
     o.l3_action = cfg.l3_action, o.r3_action = cfg.r3_action, o.pointer_stick = cfg.pointer_stick;
+    o.buttons = cfg.buttons, o.combos = cfg.combos, o.overlay = cfg.overlay, o.sleep_lid = cfg.sleep_lid;
     o.new_3ds = cfg.new_3ds;
     o.start_view = cfg.start_view;
     o.fps60 = cfg.fps60;
@@ -1234,6 +1337,7 @@ static void restore_defaults() {
     cfg.second_core = d.second_core, kernel::set_second_core(second_core_on());
     cfg.fast_loads = d.fast_loads, kernel::fs_set_fast_loads(cfg.fast_loads);
     cfg.l3_action = d.l3_action, cfg.r3_action = d.r3_action, cfg.pointer_stick = d.pointer_stick;
+    cfg.buttons = d.buttons, cfg.combos = d.combos, cfg.overlay = d.overlay, cfg.sleep_lid = d.sleep_lid, layouts::set_overlay(cfg.overlay);
     cfg.start_view = d.start_view;
     cfg.new_3ds = d.new_3ds != 0;
     cfg.fps60 = d.fps60, gpu::gl_fps60_set(cfg.fps60);
@@ -1353,6 +1457,7 @@ static bool menu_input(u64 down, bool toggle, int tx, int ty) {
         } else {
             step = down & k_left ? -1 : (down & (k_right | HidNpadButton_A)) ? 1 : 0;
         }
+        if (down) combo_note = nullptr;
         const int it = items[(size_t)menu_sel];
         if (it >= M_PLACE_BASE && (size_t)(it - M_PLACE_BASE) < search_places.size()) {  // a place the search found
             const u32 at = search_places[(size_t)(it - M_PLACE_BASE)];
@@ -1366,6 +1471,7 @@ static bool menu_input(u64 down, bool toggle, int tx, int ty) {
             }
             step = 0;
         }
+        if (it >= M_COMBO_BASE && it < M_COMBO_BASE + controls::ACTIONS && down & HidNpadButton_X) cfg.combos.held[it - M_COMBO_BASE] = 0;
     }
     if (step && !close) {
         const int it = items[(size_t)menu_sel];
@@ -1383,9 +1489,18 @@ static bool menu_input(u64 down, bool toggle, int tx, int ty) {
         case M_ONE_EYE: cfg.one_eye = !cfg.one_eye, kernel::gsp_set_one_eye(cfg.one_eye); break;
         case M_SECOND_CORE: cfg.second_core = !second_core_on(), kernel::set_second_core(second_core_on()); break;
         case M_LOADS: cfg.fast_loads = (cfg.fast_loads + 4 + step) % 4, kernel::fs_set_fast_loads(cfg.fast_loads); break;
-        case M_L3: cfg.l3_action = (cfg.l3_action + 4 + step) % 4; break;
-        case M_R3: cfg.r3_action = (cfg.r3_action + 4 + step) % 4; break;
+        case M_L3: if (!cfg.buttons.uses(controls::L3)) cfg.l3_action = (cfg.l3_action + 6 + step) % 6; break;
+        case M_R3: if (!cfg.buttons.uses(controls::R3)) cfg.r3_action = (cfg.r3_action + 6 + step) % 6; break;
         case M_POINTER_STICK: cfg.pointer_stick = !cfg.pointer_stick; break;
+        case M_LID: kernel::lid_set(!kernel::lid_closed()); break;
+        case M_SLEEP_LID: cfg.sleep_lid = !cfg.sleep_lid; break;
+        case M_BUTTONS_BACK: if (down & HidNpadButton_A) cfg.buttons = {}; break;
+        case M_OVER_SIZE: cfg.overlay.size = std::clamp(cfg.overlay.size + step * 2, 16, 50), layouts::set_overlay(cfg.overlay); break;
+        case M_OVER_OPACITY: cfg.overlay.opacity = std::clamp(cfg.overlay.opacity + step * 10, 10, 100), layouts::set_overlay(cfg.overlay); break;
+        case M_OVER_CORNER: cfg.overlay.corner = (cfg.overlay.corner + 4 + step) % 4, layouts::set_overlay(cfg.overlay); break;
+        case M_COINS:  // (tens; past an end, the other one)
+            if (coins >= 0) coins = step > 0 ? (coins >= 300 ? 0 : std::min(300, coins / 10 * 10 + 10)) : coins <= 0 ? 300 : (coins - 1) / 10 * 10;
+            break;
         case M_START_VIEW: cfg.start_view = !cfg.start_view; break;
         case M_NEW_3DS: cfg.new_3ds = !cfg.new_3ds; break;
         case M_SHOW_STATS: cfg.show_stats = !cfg.show_stats; break;
@@ -1447,6 +1562,10 @@ static bool menu_input(u64 down, bool toggle, int tx, int ty) {
         default:
             if (it >= M_CHEAT_BASE) {
                 cheats::set(it - M_CHEAT_BASE, !cheats::on(it - M_CHEAT_BASE));
+            } else if (it >= M_BUTTON_BASE) {
+                cfg.buttons.step(it - M_BUTTON_BASE, step);
+            } else if (it >= M_COMBO_BASE) {
+                if (down & HidNpadButton_A) combo_note = nullptr, combo_asked = it - M_COMBO_BASE;
             } else if (it >= M_R3_BASE) {  // a layout in or out of R3's turn
                 const unsigned bit = 1u << (it - M_R3_BASE);
                 if ((r3_layouts & ~bit) & layouts::all_bits()) r3_layouts ^= bit;  // (one at least stays on)
@@ -1456,6 +1575,11 @@ static bool menu_input(u64 down, bool toggle, int tx, int ty) {
     }
     if (close) {
         menu_open = false;
+        if (coins >= 0 && coins != coins_file) {
+            const bool kept = kernel::set_play_coins(coins);
+            LOG("[switch] Play Coins: %d to %d%s\n", coins_file, coins, kept ? "" : ", not written (the game has the file open?)");
+        }
+        coins = coins_file = -1;
         frame_asked = restore_asked = close_asked = false;
         cheats::save();
         advice_shown = false, advice_logged.clear();  // (shown again at the next opening, it is logged again)
@@ -1632,6 +1756,17 @@ static void hid_thread() {
             if (const int st = share::state(); st != share_state) share_state = st, overlay_dirty = true;  // (the menu shows it)
         }
 
+        const u32 raw = pad_bits(held);  // (as pressed, for the menu's new combination)
+        // the player's combinations (the menu's Controls), and the game without their buttons until they are let go
+        static controls::ComboState combo_state;
+        int combo = -1;
+        {
+            u32 bits = raw;
+            combo = combo_state.tick(cfg.combos, bits);
+            const u64 gone = bits_pad(raw & ~bits);
+            held &= ~gone, down &= ~gone;
+        }
+
         // + and - pressed together: the menu, opened or closed. Held together 6 s: the game closes cleanly (frontend_run's end), a count
         // on screen from the first second. Neither reaches the game while they make the combination: a + or - alone is held back its
         // first 10 ticks (43 ms, time for the other to come), and both are kept from it until they are let go.
@@ -1641,9 +1776,11 @@ static void hid_thread() {
         static bool pm_before, pm_block;
         const bool pm = (local_held & k_pm) == k_pm;  // (this console's own: the receiver's comes as a menu request)
         // a click of a stick: what the menu's Controls gives each (the pointer, the next layout, the menu)
-        const int click_l = (down & HidNpadButton_StickL) ? cfg.l3_action : 0, click_r = (down & HidNpadButton_StickR) ? cfg.r3_action : 0;
+        // (a stick whose click is a button of the game's does nothing else)
+        const int click_l = (down & HidNpadButton_StickL) && !cfg.buttons.uses(controls::L3) ? cfg.l3_action : 0,
+                  click_r = (down & HidNpadButton_StickR) && !cfg.buttons.uses(controls::R3) ? cfg.r3_action : 0;
         const auto clicked = [&](int what) { return click_l == what || click_r == what; };
-        bool toggle = share::take_menu_request() || (pm && !pm_before) || clicked(3);
+        bool toggle = share::take_menu_request() || (pm && !pm_before) || clicked(3) || combo == controls::MENU;
         pm_before = pm;
         if (pm) {
             if (hint_end > g_frame) hint_end = (u64)g_frame;  // (they know: the hint goes)
@@ -1670,11 +1807,31 @@ static void hid_thread() {
             if (!in_menu && toggle) {
                 menu_open = in_menu = true;
                 menu_section = S_GENERAL, menu_rows = false, menu_sel = 0, restore_asked = close_asked = false;
+                combo_note = nullptr, coins = coins_file = kernel::play_coins();
                 overlay_dirty = true;
                 down = 0, toggle = false;
             }
         }
         if (in_menu) {  // the game gets nothing meanwhile
+            if (combo_asked >= 0) {  // a new combination: the most buttons held at once, from all let go to all let go again
+                static int asked_for = -1;
+                static bool ready;
+                static u32 most, ticks;
+                if (asked_for != combo_asked) asked_for = combo_asked, ready = false, most = ticks = 0;
+                ticks++;
+                if (!ready) ready = !raw;
+                else most |= raw;
+                const bool nothing = !most && ticks > 6 * k_tick_hz;  // (6 s with no press: never mind)
+                if (nothing || (most && !raw)) {
+                    std::lock_guard<std::mutex> lk(menu_m);
+                    if (!nothing && controls::combo_ok(most)) cfg.combos.set(asked_for, most);
+                    else if (!nothing) combo_note = "Not taken: + with - is this menu's, and neither can be alone here.";
+                    asked_for = combo_asked = -1, overlay_dirty = true;
+                }
+                kernel::hid_extra_pad(0, 0, false, false, false);
+                kernel::hid_update(0, 0, 0, false, 0, 0);
+                continue;
+            }
             // up and down held: again and again after 0.4 s (a long list)
             static u32 held_ticks;
             const u64 k_move = HidNpadButton_AnyUp | HidNpadButton_AnyDown;
@@ -1691,7 +1848,12 @@ static void hid_thread() {
         }
         // R3, unless Controls says otherwise: the next screen layout of the ones the menu's "Layouts on R3" has on (kept when the menu
         // next closes)
-        if (clicked(2)) {
+        if (clicked(4) || combo == controls::SWAP_SCREENS) {
+            layouts::swapped() = !layouts::swapped();
+            toast_layout = layout_index.load(), toast_until = g_frame + 150, overlay_dirty = true;
+        }
+        if (clicked(5) || combo == controls::LID) kernel::lid_set(!kernel::lid_closed()), overlay_dirty = true;
+        if (clicked(2) || combo == controls::NEXT_LAYOUT) {
             const int l = layout_index, n = layouts::count();
             for (int k = 1; k <= n; k++)
                 if (r3_layouts >> ((l + k) % n) & 1) {
@@ -1702,7 +1864,6 @@ static void hid_thread() {
         }
 
         const bool z_too = !kernel::extra_pad_connected();
-        u32 buttons = map_buttons(held, z_too);
         s16 cx = stick_axis(ls.x, 156.0f), cy = stick_axis(ls.y, 156.0f);
         float rx = stick_axis(rs.x, 1000.0f) / 1000.0f, ry = stick_axis(rs.y, 1000.0f) / 1000.0f;
 
@@ -1740,7 +1901,7 @@ static void hid_thread() {
         }
         // L3: a pointer on the bottom screen (docked play, or a layout where it's small), as Toronja has it: the left stick moves it (the
         // Circle Pad rests meanwhile), ZR touches where it is. L3 again gives both back to the game.
-        if (clicked(1)) {
+        if (clicked(1) || combo == controls::POINTER) {
             pointer_on = !pointer_on;
             pointer_until = pointer_on ? ~0ull : 0;
             overlay_dirty = true;
@@ -1759,13 +1920,16 @@ static void hid_thread() {
             pointer_y = (int)pointer_fy;
             if (cfg.pointer_stick) cx = cy = 0;
             else rx = ry = 0;
-            if (z_too) buttons &= ~BTN_R;  // (ZR is the touch now, not R)
             if (!touch && (held & HidNpadButton_ZR)) {
                 touch = true;
                 tx = (u16)pointer_x.load();
                 ty = (u16)pointer_y.load();
             }
+            held &= ~(u64)HidNpadButton_ZR;  // (ZR is the touch now, whatever button of the game's it gives)
         }
+        // from here on, the buttons are the game's: each from the one the player gave it (the menu's Controls)
+        if (cfg.buttons.changed()) held = (held & ~bits_pad((1u << controls::BUTTONS) - 1)) | bits_pad(cfg.buttons.apply(pad_bits(held)));
+        const u32 buttons = map_buttons(held, z_too);
 
         // motion: the 3DS's accelerometer counts about 512 a g, its gyroscope about 14.375 a degree per second
         // (the sensor picked as Toronja's PollMotion does; SevenSixAxis's unnamed values are acceleration then angular velocity, in
@@ -1833,7 +1997,7 @@ static void hid_thread() {
             std::thread(keyboard_thread, kb).detach();
         }
 
-        kernel::hid_extra_pad(rx, ry, (held & HidNpadButton_ZL) != 0, (held & HidNpadButton_ZR) && !pointer_mode,
+        kernel::hid_extra_pad(rx, ry, (held & HidNpadButton_ZL) != 0, (held & HidNpadButton_ZR) != 0,
                               held & HidNpadButton_R);
         kernel::hid_update(buttons, cx, cy, touch, tx, ty);
         guest_samples++;
@@ -2291,7 +2455,12 @@ static void show_fatal(const char *msg) {
     consoleInit(nullptr);
     PadState pad;
     padInitializeAny(&pad);
-    printf("\n  3ds-nx\n\n  %s\n\n  %s\n", msg, back ? "Any button goes back." : "Press + to leave.");
+#ifdef RECOMP_UNIVERSAL
+    const char *const who = "Toronja Loader";
+#else
+    const char *const who = "3ds-nx";
+#endif
+    printf("\n  %s\n\n  %s\n\n  %s\n", who, msg, back ? "Any button goes back." : "Press + to leave.");
     while (appletMainLoop()) {
         padUpdate(&pad);
         if (padGetButtonsDown(&pad) & (back ? ~0ull : (u64)HidNpadButton_Plus)) break;
@@ -2535,6 +2704,7 @@ static bool back_to_menu() {
     prof::stop();  // (it pauses the threads it samples)
     share::stop();
     localplay::stop();
+    gpu::texpack_stop();
     kernel::let_go_for_exit();
     bool ok = leave::end_threads(3000, why);
     if (ok) {
@@ -2548,6 +2718,7 @@ static bool back_to_menu() {
         tsExit(), psmExit();
         switch_sockets_close();
         game_module::unload();
+        gpu::shader_jit_close();
         svcSleepThread(20000000ull);  // (the GPU thread's last steps)
 #ifdef __SWITCH2__
         // (the window's layer holds the root of the GPU's session, which gives it only once: released, the next program gets another)
@@ -2586,7 +2757,10 @@ void frontend_run() {
     auto next_vblank = steady_clock::now() + frame;
     auto next_time = steady_clock::now();
     u64 frames = 0;
+    console_sleep::start();
+    process_games::start();
     while (appletMainLoop() && !quit_requested) {
+        console_sleep::tick(cfg.sleep_lid);
         std::this_thread::sleep_until(next_vblank);
         if (steady_clock::now() - next_vblank > frame * 8) next_vblank = steady_clock::now();
         kernel::gsp_vblank();
@@ -2617,6 +2791,7 @@ void frontend_run() {
     // through), and so is every log line (core.cpp syncs each); the threads' places go in the log last, for the next look at it.
     LOG("[switch] closing (%s) at VBlank %llu\n", quit_requested ? "+ and - held" : "from the HOME menu", (unsigned long long)g_frame);
     if (quit_requested) kernel::dump_threads();
+    console_sleep::stop();
     audoutStopAudioOut();
     appletSetMediaPlaybackState(false);
     appletSetCpuBoostMode(ApmCpuBoostMode_Normal);  // (the loading bar's, if the game closed during it)
@@ -2651,11 +2826,18 @@ void frontend_run() {
         fclose(f);
     }
     const std::string &next = g_return.empty() ? g_self : g_return;
+    // The sixth game of this process ends at HOME, as one more could end in the system's own error. Its threads are ended and the GPU given
+    // back first all the same: with the game's threads left running, one of two such ends was a data abort (2168-0002) on 2026-12-19.
+    const bool full = process_games::full();
     if (direct_return && quit_requested && !next.empty() && envHasNextLoad() && stopped && hid_stopped && (gpu_parked || !gl_presents) && back_to_menu()) {
-        remove("sdmc:/nx2-flow/return.txt");
-        __nx_applet_exit_mode = 0;
-        envSetNextLoad(next.c_str(), ("\"" + next + "\"").c_str());
-        LOG("[switch] closed: %s is next\n", next.c_str());
+        if (!full) {  // (nx2-flow's mark stays for the next opening from HOME)
+            remove("sdmc:/nx2-flow/return.txt");
+            __nx_applet_exit_mode = 0;
+            envSetNextLoad(next.c_str(), ("\"" + next + "\"").c_str());
+        }
+        process_games::say("closed");
+        if (full) LOG("[switch] closed: %d games in this process, so it ends at HOME\n", process_games::opened());
+        else LOG("[switch] closed: %s is next\n", next.c_str());
         rt_log_sync();
         fflush(nullptr);
         for (int fd = 3; fd < 1024; fd++) close(fd);  // (files the game left open would stay open for the next program)
@@ -2823,6 +3005,36 @@ int launch::default_fsr = RECOMP_FSR;
 #endif
 int launch::default_fast_loads = RECOMP_FAST_LOADS;
 
+#ifdef RECOMP_UNIVERSAL
+extern "C" int ds_play(const char *path);  // port/ds/switch/main.cpp, the whole of port/ds behind it (build_switch.py, ds_part)
+
+// A DS game, played to its end; then the list (or the program that started this one) again. Nothing of the 3DS's runtime has started:
+// port/ds has its own processors, picture and sound, and shares only the console with it.
+[[noreturn]] static void play_ds(const std::string &path) {
+    boot_stage(("DS game: " + path).c_str());
+    const int full = ds_play(path.c_str());
+    usb::close();
+#ifdef __SWITCH2__
+    nwindowReleaseVi2Layer(nwindowGetDefault());  // (as back_to_menu: the window's layer holds the root of the GPU's session)
+#endif
+    const std::string &next = g_return.empty() ? g_self : g_return;
+    // Every thread ended and the heap as it was given: the next program in this process takes what it finds there for zeros
+    std::string why;
+    const bool clean = leave::end_threads(3000, why) && leave::clean(why);
+    boot_stage(clean ? "the DS game closed" : ("the DS game closed, and can't go straight back: " + why).c_str());
+#ifndef __SWITCH2__
+    const bool home = home_menu::from_icon();
+#else
+    const bool home = false;
+#endif
+    __nx_applet_exit_mode = full || home || !clean;
+    if (envHasNextLoad()) envSetNextLoad(full ? "" : next.c_str(), full || next.empty() ? "" : ("\"" + next + "\"").c_str());
+    if (clean && !full) remove("sdmc:/nx2-flow/return.txt");  // (nx2-flow's mark stays for the next opening from HOME)
+    fflush(nullptr);
+    _exit(0);
+}
+#endif
+
 int main(int argc, char **argv) {
     g_argv = argv;
 #ifdef RECOMP_UNIVERSAL
@@ -2878,8 +3090,13 @@ int main(int argc, char **argv) {
         atexit([] { usb::close(); });  // (leaving the menus: the next program may want the drive)
         boot_stage(want.empty() ? "the list of games" : ("opening " + want).c_str());
         direct::Title t;
-        if (want.empty()) games_menu::choose(t);
-        else if (!games_menu::open(want, asked, t, why)) boot_stage(why.c_str()), early_error((want + "\n  can't be played: " + why + ".").c_str(), !back.empty());
+        if (direct::is_nds(want)) {
+            if (usb::on_drive(want) && !games_menu::usb_ready(why)) early_error(("The USB drive can't be read: " + why + ".").c_str(), !back.empty());
+            play_ds(want);
+        }
+        if (want.empty()) {
+            if (const std::string ds = games_menu::choose(t); !ds.empty()) play_ds(ds);
+        } else if (!games_menu::open(want, asked, t, why)) boot_stage(why.c_str()), early_error((want + "\n  can't be played: " + why + ".").c_str(), !back.empty());
         use_title(t);
         boot_stage((std::string("game: ") + game_name()).c_str());
     }
@@ -2974,6 +3191,7 @@ int main(int argc, char **argv) {
         LOG("[switch] second core beside the first: %s, %s\n", second_core_on() ? "on" : "off", cfg.second_core < 0 ? "the game's own" : "chosen in the menu");
         cfg.fast_loads = o.fast_loads, kernel::fs_set_fast_loads(cfg.fast_loads);
         cfg.l3_action = o.l3_action, cfg.r3_action = o.r3_action, cfg.pointer_stick = o.pointer_stick;
+        cfg.buttons = o.buttons, cfg.combos = o.combos, cfg.overlay = o.overlay, cfg.sleep_lid = o.sleep_lid, layouts::set_overlay(cfg.overlay);
         cfg.start_view = o.start_view;
         cfg.fps60 = o.fps60;
         cfg.fsr = o.fsr;

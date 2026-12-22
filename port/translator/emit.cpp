@@ -1144,6 +1144,10 @@ struct Fn {
         SO(), args(0), ref(BL, Ref::FUNC, to), keep(p.index(to)), b(ret);
     }
     void dispatch_tpc() { args(0), runtime(RT_DISPATCH); }
+    // Whoever calls this function reads some of r4-r11 back from the CPU after it (custom_out). What it leaves into through a register
+    // isn't known to be read so, and leaves its own values there: it is called instead, and this function's put back after it. A game of
+    // 2012 whose failed checks were followed by their file's name, read as code that writes r5, drew a layout that wasn't there.
+    bool hands_back() const { return !safe && out_mask_r & KEPT; }
     void check_pc(u32 to, u32 l) { ldr_cpu(16, O_PC), mov_imm(17, to), e(dp(EOR, 16, 16, 17)), cbnz(16, l); }  // to l if it went elsewhere
 
     void safe_call(const Ins &i) {  // a call in safe code
@@ -1330,7 +1334,8 @@ struct Fn {
                     dispatch_tpc(), keep(), b(ret);
                     put(l);
                 }
-                tail(Ref::RUNTIME, RT_DISPATCH, 0);
+                if (hands_back()) dispatch_tpc(), sync_regs(out_mask_r & KEPT, false), b(ret);
+                else tail(Ref::RUNTIME, RT_DISPATCH, 0);
             } else {
                 str_cpu(TPC, O_PC), SOR(), b(ret);
             }
@@ -1372,6 +1377,8 @@ struct Fn {
         }
         out_mask_r = mine & 0xFFFF, out_mask_v = mine >> 16;
         regs |= out_mask_r, vregs |= out_mask_v;
+        if (hands_back())
+            for (const Ins *i : w.list) calls |= i->kind == JMP && !i->ret;
         unloaded = goes_on || safe ? 0 : pushed & ~(u32)((p.custom_in[index] | mine) & 0xFFFF);
         alloc_vfp();
         for (u32 r = 4; r < 14; r++)

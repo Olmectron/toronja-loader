@@ -57,6 +57,8 @@ void register_service(std::shared_ptr<Service> s);
 std::shared_ptr<Service> find_service(const std::string &name);
 std::shared_ptr<Service> find_port(const std::string &name);
 u32 service_request(std::shared_ptr<Session> s, Thread *t, Lock &lk);
+void note_request(const char *service, const IPC &ipc);  // kernel.cpp: for log_calls
+void log_calls();  // (lock held) the game's last calls and the last ones refused, into the log: it is about to stop by itself
 void init_services();
 
 // Session handle to a host service object (for services that hand out sub-sessions, e.g. fs files)

@@ -1,8 +1,8 @@
 # Toronja Loader
 
-One program for the Switch and the Switch 2 that plays **your own** Nintendo 3DS games straight from their files: put a
-`.3ds` or `.cia` on the card and choose it. The first time, the console prepares the game in a few seconds to a minute;
-after that it starts at once. No PC is needed.
+One program for the Switch and the Switch 2 that plays **your own** Nintendo 3DS and DS games straight from their files: put
+a `.3ds`, `.cia` or `.nds` on the card and choose it. The first time, the console prepares a 3DS game in a few seconds to a
+minute; after that it starts at once, as a DS game always does. No PC is needed.
 
 > [!WARNING]
 > Unofficial software, provided "as is", with no warranty of any kind. Back up your SD card and your saves first, and use
@@ -11,7 +11,8 @@ after that it starts at once. No PC is needed.
 ## Quick start
 
 1. Copy `toronja-loader.nro` to `/switch/toronja-loader/` on the card.
-2. Copy your games (`.3ds`, `.cci`, `.cxi`, `.cia`), with their updates and DLC, to `/3ds-nx/roms/`.
+2. Copy your games (`.3ds`, `.cci`, `.cxi`, `.cia`), with their updates and DLC, to `/3ds-nx/roms/`. DS games
+   (`.nds`) go there too, or in `/roms/nds/`.
 3. Open the Homebrew menu **with full memory** (hold R while opening a game), start Toronja Loader and choose a game.
 
 The whole of it, with the optional files from your 3DS: **[Get started](docs/wiki/Get-started.md)**.
@@ -33,6 +34,7 @@ Everything, and where each thing goes on the card: **[What works](docs/wiki/Feat
 | [Get started](docs/wiki/Get-started.md) | The first game, the folders, the files from your 3DS |
 | [What works](docs/wiki/Features.md) | Every feature, and where saves, mods, cheats and the rest go |
 | [With the PC tool](docs/wiki/PC-tool.md) | What 3ds-nx's tool adds: layouts, shaders made ahead, saves, sending |
+| [DS games](docs/wiki/DS-games.md) | `.nds` files: where they go, their buttons and their saves |
 | [Files and folders](docs/wiki/Files-and-folders.md) | Where games are looked for, and what the program writes |
 | [Updates and DLC](docs/wiki/Updates-and-DLC.md) | How they must be to be recognised: no structure, only the right region |
 | [Encrypted games](docs/wiki/Encrypted-games.md) · [3DS system files](docs/wiki/System-files.md) | |

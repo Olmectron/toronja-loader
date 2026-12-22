@@ -154,17 +154,6 @@ DkResult Swapchain::initialize(void* nativeWindow, DkImage const* const images[]
 		return DkResult_Fail;
 	}
 
-	u64 freeSlots = 0;
-	if (R_FAILED(vi2GetLayerAvailability(m_layer, &freeSlots)))
-		return DkResult_Fail;
-	for (uint32_t i = 0; i < numImages; i ++)
-	{
-		if (!freeSlots)
-			return DkResult_Fail;
-		m_slots[i].layerSlot = __builtin_ctzll(freeSlots);
-		freeSlots &= freeSlots - 1;
-	}
-
 	for (uint32_t i = 0; i < numImages; i ++)
 	{
 		DkResult res = registerImage(i);
@@ -181,10 +170,33 @@ DkResult Swapchain::initialize(void* nativeWindow, DkImage const* const images[]
 	return DkResult_Success;
 }
 
+// (3ds-nx patch 4) A slot of the layer that the display has given back, as libounce's own window takes one (cpu_window.c): each
+// image had a slot of its own here, presented to again without asking, and the display refused it while it still held it (0x272).
+bool Swapchain::acquireLayerSlot(u8& slot)
+{
+	u64 start = armGetSystemTick();
+	vi2WaitLayerAvailability(m_layer, 0);
+	for (;;)
+	{
+		u64 freeSlots = 0;
+		if (R_FAILED(vi2GetLayerAvailability(m_layer, &freeSlots)))
+			return false;
+		if (freeSlots)
+		{
+			slot = (u8)__builtin_ctzll(freeSlots);
+			return true;
+		}
+		if (armTicksToNs(armGetSystemTick() - start) > s_releaseTimeoutNs)
+			return false;
+		vi2WaitLayerAvailability(m_layer, 5'000'000);
+	}
+}
+
 Swapchain::~Swapchain()
 {
-	u64 freeSlots = 0;
-	if (m_layer && m_onScreen >= 0 && R_SUCCEEDED(vi2GetLayerAvailability(m_layer, &freeSlots)) && freeSlots)
+	// (waits for a slot: without one the image stayed on the display while its memory went back to the program)
+	u8 layerSlot = 0;
+	if (m_layer && m_onScreen >= 0 && acquireLayerSlot(layerSlot))
 	{
 		Vi2PresentOptions opts;
 		makePresentOptions(opts, *m_images[m_onScreen]);
@@ -192,7 +204,7 @@ Swapchain::~Swapchain()
 
 		u64 slots = 0;
 		GsvNativeSync release = {};
-		Result rc = vi2UnregisterLayerImage(m_layer, __builtin_ctzll(freeSlots), &opts, &slots, &release);
+		Result rc = vi2UnregisterLayerImage(m_layer, layerSlot, &opts, &slots, &release);
 		if (R_FAILED(rc))
 			DK_WARNING("failed to take the display off the swapchain (rc=%08x)", rc);
 	}
@@ -259,16 +271,24 @@ void Swapchain::presentImage(int imageSlot, DkFence const& fence)
 		wait.wait();
 	}
 
+	u8 layerSlot = 0;
+	if (!acquireLayerSlot(layerSlot))
+	{
+		releaseSlot(imageSlot);
+		DK_WARNING("the display gave no slot back in a second: a picture skipped");
+		return;
+	}
+
 	GsvNativeSync release = {};
 	u64 slots = 0;
-	Result rc = vi2PresentLayer(m_layer, m_slots[imageSlot].layerSlot, m_slots[imageSlot].imageId, &opts, &producer, &slots, &release);
+	Result rc = vi2PresentLayer(m_layer, layerSlot, m_slots[imageSlot].imageId, &opts, &producer, &slots, &release);
 	if (R_FAILED(rc) && hasProducer)
 	{
 		DK_WARNING("present with a producer dependency failed (rc=%08x)", rc);
 		DkFence wait = fence;
 		wait.wait();
 		producer = {};
-		rc = vi2PresentLayer(m_layer, m_slots[imageSlot].layerSlot, m_slots[imageSlot].imageId, &opts, &producer, &slots, &release);
+		rc = vi2PresentLayer(m_layer, layerSlot, m_slots[imageSlot].imageId, &opts, &producer, &slots, &release);
 	}
 	if (R_FAILED(rc))
 	{

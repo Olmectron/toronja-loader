@@ -13,7 +13,6 @@ class Swapchain : public ObjBase
 		bool hasMemory;
 		bool hasImage;
 		bool hasAlias;
-		u8 layerSlot;
 		GsvNativeSync release;
 	};
 
@@ -33,6 +32,7 @@ class Swapchain : public ObjBase
 	void retireImage(uint32_t slot);
 	void makePresentOptions(Vi2PresentOptions& opts, DkImage const& img);
 	void releaseSlot(int imageSlot);
+	bool acquireLayerSlot(u8& slot);
 public:
 	constexpr Swapchain(DkDevice dev, uint32_t numImages) noexcept : ObjBase{dev},
 		m_window{}, m_layer{},

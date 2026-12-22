@@ -11,6 +11,7 @@ What has been tried on a console and what hasn't: [the table of checks](../unive
 |---|---|
 | The program | `/switch/toronja-loader/toronja-loader.nro` |
 | Games, updates, DLC | `/3ds-nx/roms`, `/roms/3ds`, `/roms/n3ds`, `/3ds`, `/cias`, and the folders in `/3ds-nx/folders.txt` |
+| DS games | The same folders, `/roms/nds`, `/roms/ds`, `/nds` and `/roms`: [DS games](DS-games.md) |
 | **Saves** | `/3ds-nx/saves/<TITLE ID>/` (slots 2 to 9 in `slot2/` to `slot9/` there) |
 | A game's settings | `/3ds-nx/launch/<TITLE ID>.txt` |
 | Mods to turn on and off | `/3ds-nx-mods/<TITLE ID>/<a name>/`, or a `.zip` there |
@@ -64,7 +65,9 @@ How each is laid out, and which wins: [Mods, textures, cheats and layouts](Mods.
   OpenGL. Chosen on the screen before the game.
 - **Resolution** 1x to 5x the 3DS's, one for handheld and one for docked. Without a choice: 2x and 3x on a Switch,
   3x and 4x on a Switch 2.
-- **Screen layouts:** eight every game has, and your own. **R3** goes to the next one, and its name shows in a corner.
+- **Screen layouts:** ten every game has, and your own. Two of them are **Hybrid** (the top screen large, and both small beside it)
+  and **Overlay** (the bottom screen small over a corner of the top one: its size, opacity and corner are in the menu, **Screens**).
+  **R3** goes to the next one, and its name shows in a corner.
 - **FSR 1** upscaling, and **frames in between** (30, 60, or up to 120 on a Switch 2's 120 Hz screen).
 - The game's **3D banner** and jingle on the screen before it.
 
@@ -84,7 +87,17 @@ How each is laid out, and which wins: [Mods, textures, cheats and layouts](Mods.
 | + and − together | The menu. Held for 6 seconds: close the game |
 | Joy-Con 2 as a mouse (Switch 2) | Moves the pointer |
 
-What each stick's click does (the pointer, the next layout, the menu, or nothing) and which stick moves the pointer are
+In the game's menu, **Controls**, you can also:
+
+- give any button of the 3DS to another of the console's, a stick's click included;
+- choose a button, or several held together, to go to the next layout, swap the two screens, close or open the 3DS's lid, turn the pointer
+  on or open the menu (the game no longer gets a button that is alone there);
+- close and open the **lid**, for a game that asks for it. Putting the console to sleep and waking it counts as
+  closing and opening it too (**Console's sleep closes it** turns that off); going to the HOME menu doesn't.
+
+The 3DS's **Play Coins** can be changed in the menu, **General**. Every game shares them.
+
+What each stick's click does (the pointer, the next layout, the menu, the screens swapped, the lid, or nothing) and which stick moves the pointer are
 chosen in the game's menu, **Controls**. Motion controls work. **New 3DS mode** (the screen before the game, Controls) is for a game that needs the second stick
 or ZL and ZR.
 

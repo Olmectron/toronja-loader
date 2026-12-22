@@ -247,7 +247,10 @@ u32 shader_emit_loops(const ShaderProgram *p, u32 entry) {
     return p->entries.find(entry)->second.emask;
 }
 
-void shader_free(const ShaderProgram *p) { delete p; }
+void shader_free(const ShaderProgram *p) {
+    shader_jit_forget(p);
+    delete p;
+}
 
 // Level-5's outlines walk a triangle strip with adjacency and, at each silhouette edge, emit a quad from the edge out along an offset each
 // vertex carries. Nothing else has its emit routine, and the offset comes from the one multiply of an input by a uniform into a temporary.
@@ -308,6 +311,7 @@ const ShaderProgram *shader_get_program(ShaderSetup &s) {
             for (auto &kv : cache)
                 if (kv.second.get() == g.vs.prog || kv.second.get() == g.gs.prog)
                     keep.emplace(kv.first, std::move(kv.second));
+                else shader_jit_forget(kv.second.get());
             cache.swap(keep);
             g_shader_cache_flushes++;
         }
@@ -622,6 +626,18 @@ void shader_run(const ShaderProgram *P, ShaderUnit &u, const bool *ub, const u8 
         }
     }
 }
+
+// ---------------------------------------------------------------- native code
+#if defined(__aarch64__) && (defined(__SWITCH__) || defined(SHADER_JIT_TEST))
+}  // namespace gpu
+#include "shader_jit.h"
+namespace gpu {
+#else
+void (*shader_jit_emit)(ShaderUnit &u);
+ShaderFn shader_jit(const ShaderProgram *, const ShaderUnit &, const bool *, const u8 (*)[4], u32) { return nullptr; }
+void shader_jit_forget(const ShaderProgram *) {}
+void shader_jit_close() {}
+#endif
 
 // ---------------------------------------------------------------- 4-wide SoA interpreter
 // Runs four vertices through a program at once: every register component holds the four lanes.

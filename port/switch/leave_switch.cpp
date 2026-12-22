@@ -7,6 +7,7 @@
 // wake and call threadExit. What a thread held is never given back, so the caller only uses locks that nobody waits with.
 // clean() then looks at the heap page by page; a "no" from either means: end the process, as always before.
 #include "leave_switch.h"
+#include "rt.h"
 
 #include <switch.h>
 #include <unistd.h>
@@ -14,6 +15,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 extern "C" {
@@ -24,8 +26,6 @@ Result __real_svcWaitSynchronization(s32 *index, const Handle *handles, s32 coun
 void __real_svcSleepThread(s64 ns);
 void NX_NORETURN __real___nx_exit(Result rc, LoaderReturnFn back);
 }
-
-extern "C" char __start__[];  // (libnx's switch.ld: this program's first address)
 
 namespace {
 struct Slot {
@@ -67,8 +67,30 @@ bool ended(const Slot &s) {
 
 extern "C" {
 Result __wrap_threadCreate(Thread *t, ThreadFunc entry, void *arg, void *stack, size_t size, int prio, int core) {
-    const Result rc = __real_threadCreate(t, entry, arg, stack, size, prio, core);
-    if (R_FAILED(rc)) return rc;
+    Result rc = __real_threadCreate(t, entry, arg, stack, size, prio, core);
+#ifdef RECOMP_EMULATOR
+    // (game_module.cpp: the test build. The emulator leaves memory the GPU had as the GPU's after it is given back, and refuses a stack
+    // there: all such memory that a stack would get is kept, so that the next is elsewhere)
+    for (int k = 0; k < 4096 && R_FAILED(rc) && !stack; k++) {
+        const size_t whole = ((size + 0xfff) & ~(size_t)0xfff) + 0x4000;
+        u8 *at = (u8 *)aligned_alloc(0x1000, whole);
+        MemoryInfo info{};
+        u32 page;
+        if (!at) break;
+        bool marked = false;
+        for (u8 *q = at; q < at + whole && !marked; q = (u8 *)(info.addr + info.size))
+            if (R_FAILED(svcQueryMemory(&info, &page, (u64)q))) break;
+            else marked = info.attr != 0;
+        if (marked) continue;
+        free(at);
+        rc = __real_threadCreate(t, entry, arg, stack, size, prio, core);
+        if (R_FAILED(rc)) (void)aligned_alloc(0x1000, whole);
+    }
+#endif
+    if (R_FAILED(rc)) {  // (the C++ library says only "Not enough space")
+        LOG("[process] a thread was refused: %08x, a stack of %zu KB, priority %d, core %d\n", rc, size >> 10, prio, core);
+        return rc;
+    }
     mutexLock(&slots_lock);
     for (Slot &s : slots)
         if (!s.thread) {
@@ -149,7 +171,10 @@ bool end_threads(int wait_ms, std::string &why) {
         __real_svcSleepThread(5000000);
     }
     // (where each is, for the log: addresses in this program, as in its .elf)
-    const u64 base = (u64)__start__;
+    MemoryInfo mi = {};
+    u32 page;
+    svcQueryMemory(&mi, &page, (u64)&__wrap_svcSleepThread);  // (__start__ is a number to the linker, 0 here: the code's first page is asked for)
+    const u64 base = mi.addr;
     int n = 0;
     why.clear();
     for (Slot &s : slots) {
@@ -158,10 +183,22 @@ bool end_threads(int wait_ms, std::string &why) {
         ThreadContext c = {};
         const bool paused = R_SUCCEEDED(svcSetThreadActivity(s.thread->handle, ThreadActivity_Paused));
         if (paused) svcGetThreadContext3(&c, s.thread->handle);
+        std::string callers;  // by the frame pointers, as far as they can be read
+        for (u64 fp = c.fp, i = 0; paused && i < 10 && fp && !(fp & 7); i++) {
+            MemoryInfo m = {};
+            if (R_FAILED(svcQueryMemory(&m, &page, fp)) || !(m.perm & Perm_R) || fp + 16 > m.addr + m.size) break;
+            const u64 *const f = (const u64 *)fp;
+            char a[24];
+            snprintf(a, sizeof a, " %llx", (unsigned long long)(f[1] - base));
+            callers += a;
+            if (f[0] <= fp) break;
+            fp = f[0];
+        }
         if (paused) svcSetThreadActivity(s.thread->handle, ThreadActivity_Runnable);
         snprintf(b, sizeof b, "%sa thread didn't end: start %llx, at %llx from %llx%s", n > 1 ? "; " : "", (unsigned long long)((u64)s.entry - base),
                  (unsigned long long)(c.pc.x - base), (unsigned long long)(c.lr - base), s.waits ? ", waiting on a condition" : "");
         why += b;
+        if (!callers.empty()) why += ", called from" + callers;
     }
     return false;
 }

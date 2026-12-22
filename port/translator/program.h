@@ -92,6 +92,7 @@ private:
     bool byte_table(u32 a, u32 rm, std::vector<u32> &t);
     bool writes(u32 a, u32 r);
     bool saves_lr(u32 key);
+    bool follows_end(u32 key);
     bool plausible_entry(u32 key);
     void gap_candidates();
     bool head_reads_flags(u32 a, u32 th);

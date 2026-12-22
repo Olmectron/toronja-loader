@@ -63,6 +63,17 @@ game, and a game's code can live in a file of its own (tried on the PC, see [Mod
 of work is a native version of the translator that writes machine code with no assembler, no gcc and no Python. The shaders
 can't all be prebuilt, but the console already makes the missing ones itself.
 
+## The DS's games in the same NRO
+
+`port/ds` is a program of its own: the DS's two processors with a translator to AArch64 that runs on the console (`jit.cpp`), its 2D and
+3D, its sound, and a frontend (`port/ds/switch`). It shares no code, memory or thread with the 3DS's runtime. `build_switch.py`'s
+`ds_part` links it, with a copy of deko3d or drako3d of its own, into one object where everything but `ds_play` is local, so no symbol of
+either side can be taken for the other's. The list (`games_menu.cpp`, with `port/direct/nds.cpp` reading the banners) gives back the `.nds`
+file chosen, and `main()` calls `ds_play` with it before any of the 3DS's runtime starts: the guest's memory, its renderer and its threads
+don't exist in that process. For a 3DS game, what changes is a larger file (0.3 MB): the large buffers of the DS's side are taken when one of its games starts.
+
+`tools/switch/build_ds.py --universal` still builds the DS's side alone, for tests.
+
 ## What depends on the game today
 
 `tools/switch/build_switch.py`, `--a64 --backend both`, logs of 23 games built on 2026-12-16 (4 cores / 8 threads, some builds

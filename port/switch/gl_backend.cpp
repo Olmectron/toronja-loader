@@ -1592,6 +1592,9 @@ struct Target {
     u32 syncs = 0;           // times brought from memory since the last log (ensure_synced)
     bool st_zero = true;     // a depth target with a stencil: all of it 0 (depth_rows_can)
     u64 uid = 0;             // never the same for two targets (the 60 fps option's frames name targets by it)
+    u32 in_list = 0;         // the command list that last drew it, and for metal_list_end: how many have since it was last left alone
+    u32 lists = 0;
+    u64 list_frame = 0;
 };
 u64 write_seq, target_uses, target_uids;
 std::vector<std::unique_ptr<Target>> targets;
@@ -1606,6 +1609,19 @@ u64 flush_ns, tex_upload_ns, present_ns, swap_ns;
 u64 draw_sub_ns[3];   // and its third part's: the pipeline, the state, the textures
 u64 draw_part_ns[4];  // gl_draw's time by part: vertices and target, uniforms, pipeline with state and textures, the draw call
 u64 hw_draws, hw_verts, hw_fallbacks;
+u64 hw_sent_bytes, hw_same_bytes;  // for the log: vertices copied for the GPU, and those a draw of the same list had already sent
+// What the draws of one command list have sent the GPU. A field of flowers is one model drawn a hundred times over, and a map's pieces are
+// a few triangles each of one big array: every draw used to copy all the vertices between its lowest and its highest, 700 for a handful of
+// triangles, twice (into a vector, then into the ring): most of the GPU thread's time, and a 30 fps game at 20 on a Switch (2026-12-20).
+// Within a list the memory can't change under the draws (a 3DS's own GPU reads it at any time meanwhile); the next list looks again. And
+// the bytes stay put while the ring is in the same segment (ring_epoch).
+struct SentArray {
+    u32 serial = 0, epoch = 0, addr = 0, stride = 0, bytes = 0, off = 0;
+} sent_arrays[1024];
+struct SentIndices {
+    u32 serial = 0, epoch = ~0u, addr = 0, count = 0, u16s = 0, minv = 0, maxv = 0, off = 0;
+} sent_indices[1024];
+u32 sent_slot(u32 addr, u32 n) { return ((addr >> 1) * 2654435761u ^ n * 40503u * 65537u) >> 22; }
 u32 wb_reads, wb_prewrites, up_definite, up_maybe, gpu_copies;  // write-backs because the CPU reads / partly overwrites; targets the CPU wrote  // draws with the vertex program on the GPU (gl_draw), and ones it left to the CPU
 size_t vp_count;                       // vertex shaders made
 inline u64 now_ns() { return armTicksToNs(armGetSystemTick()); }
@@ -1957,6 +1973,7 @@ bool peek_target(u32 addr, u32 bytes) {
 // the GPU wrote t: newer than memory, and its aliases out of date
 void mark_drawn(Target *t) {
     t->version++;
+    t->in_list = list_serial;
     t->gpu_newer = true;
     t->seq = ++write_seq;
     t->drawn_frame = g_frame;
@@ -3178,7 +3195,8 @@ void dk_check_outputs(const Gx2Draw &d, const VpShader &vp, u64 key, u32 minv, u
 u32 hw_enabled;  // the attribute arrays enabled on hw_vao
 std::vector<u8> hw_vdata, hw_udata;
 
-const VpShader &vp_shader(const Gx2Draw &d, u64 key) {
+// rounds: (deko3d) how many times its loops are written out, UNROLL or UNROLL_MORE, the second under a key of its own
+const VpShader &vp_shader(const Gx2Draw &d, u64 key, int rounds = 0) {
     auto it = vps.find(key);
     if (it != vps.end()) return it->second;
     VpShader &v = vps[key];
@@ -3212,8 +3230,10 @@ const VpShader &vp_shader(const Gx2Draw &d, u64 key) {
     if (const size_t pp = glsl.find("    vec4 p = vec4("); dk_precise && pp != std::string::npos) glsl.insert(pp + 4, "precise ");  // (dk_vertex_text.h's dk_precise_position)
 #endif
 #ifdef DKGL
+    // (the longer form isn't put there: the start would shape its text as the usual one. It is found by its name, dk_names)
+    if (rounds > UNROLL) on_card_vs.insert(key);
     remember_on_card('v', key, glsl);  // (as it is before dk_vertex_glsl: the next start shapes it as that build does)
-    glsl = dk_vertex_glsl(glsl, v.loop_ints, &v.raw, d.entry, key);
+    glsl = dk_vertex_glsl(glsl, v.loop_ints, &v.raw, d.entry, key, rounds ? rounds : UNROLL);
     if (glsl.empty()) return v;
 #endif
     v.glsl = glsl;
@@ -3725,16 +3745,28 @@ bool gl_draw(const Gx2Draw &d) {
         u32 entry = ~0u;
         bool b[16];
         s8 slots[24];
-        u64 key;
+        u64 key, own;  // the form this draw uses, and the program's own
     } vk;
     if (vk.prog != d.prog || vk.entry != d.entry || memcmp(vk.b, g.vs.b, sizeof vk.b) || memcmp(vk.slots, d.slot_src, sizeof vk.slots)) {
         vk.prog = d.prog;
         vk.entry = d.entry;
         memcpy(vk.b, g.vs.b, sizeof vk.b);
         memcpy(vk.slots, d.slot_src, sizeof vk.slots);
-        vk.key = (vs_variant_key(d.prog, d.entry, g.vs.b, d.slot_src) ^ shader_left_tag(d.prog, d.entry));
+        vk.own = (vs_variant_key(d.prog, d.entry, g.vs.b, d.slot_src) ^ shader_left_tag(d.prog, d.entry));
     }
-    VpShader &vp = const_cast<VpShader &>(vp_shader(d, vk.key));
+    vk.key = vk.own;
+    VpShader *vpp = const_cast<VpShader *>(&vp_shader(d, vk.key));
+#ifdef DKGL
+    // A loop that counts further than it is written out: the program's longer form. A game whose models go round five times had them all
+    // shaded by the CPU, 390000 triangles a second on its title screen: half of a Switch 2's thread, more than a Switch has (2026-12-20).
+    for (u8 k : vpp->loop_ints)
+        if (const s32 n = (s32)g.vs.i[k][0]; n >= UNROLL && n < UNROLL_MORE) {
+            vk.key = vk.own ^ 0x6c6f6f7073313600ull;
+            vpp = const_cast<VpShader *>(&vp_shader(d, vk.key, UNROLL_MORE));
+            break;
+        }
+#endif
+    VpShader &vp = *vpp;
     if (vp.glsl.empty()) {
         hw_fallbacks++;
         return false;
@@ -3774,8 +3806,10 @@ bool gl_draw(const Gx2Draw &d) {
             LOG("[gl test] a draw with floats: program %016llx, topology %u, %s, %u vertices, first %u, %u attributes\n", (unsigned long long)vk.key,
                 (unsigned)d.topology, !d.indexed ? "no indices" : d.index_u16 ? "16-bit indices" : "8-bit indices", d.count, d.first, d.num_attr);
     }
-    for (u8 k : vp.loop_ints)  // (a loop written out UNROLL times: one that counts further is the CPU's)
-        if ((s32)g.vs.i[k][0] >= UNROLL) {
+    for (u8 k : vp.loop_ints)  // (a loop that counts further than even the longer form is the CPU's)
+        if ((s32)g.vs.i[k][0] >= (vk.key == vk.own ? UNROLL : UNROLL_MORE)) {
+            static u32 told;
+            if (told++ < 4) LOG("[gl] vertex program entry %u: a loop of %d rounds, the CPU shades its draws\n", d.entry, (int)g.vs.i[k][0] + 1);
             hw_fallbacks++;
             return false;
         }
@@ -3822,7 +3856,10 @@ bool gl_draw(const Gx2Draw &d) {
 
     // the vertices the draw reaches
     u32 minv, maxv;
-    if (d.indexed) {
+    SentIndices *si = d.indexed && !f60_rep ? &sent_indices[sent_slot(d.index_addr, d.count)] : nullptr;
+    if (si && si->serial == list_serial && si->addr == d.index_addr && si->count == d.count && si->u16s == (u32)d.index_u16) {
+        minv = si->minv, maxv = si->maxv;
+    } else if (d.indexed) {
         minv = 0xffff, maxv = 0;
         if (d.index_u16)
             for (u32 i = 0; i < d.count; i++) {
@@ -3832,6 +3869,7 @@ bool gl_draw(const Gx2Draw &d) {
             }
         else
             for (u32 i = 0; i < d.count; i++) minv = std::min<u32>(minv, ip[i]), maxv = std::max<u32>(maxv, ip[i]);
+        if (si) *si = {list_serial, ~0u, d.index_addr, d.count, (u32)d.index_u16, minv, maxv, 0};
     } else {
         minv = d.first, maxv = d.first + d.count - 1;
     }
@@ -3851,7 +3889,38 @@ bool gl_draw(const Gx2Draw &d) {
         if (!at.is_default && at.elems && at.stride) reg_array[r] = (u8)join_vertex_array(arrays, n_arrays, at);
     }
     hw_vdata.clear();
-    for (u32 k = 0; k < n_arrays; k++) {
+    // Straight into the ring, or not at all when a draw of this list sent the same; by way of hw_vdata when somebody reads it there (the
+    // 60 fps option's record, the log of a frame, the tests).
+    bool sent = ring.ptr && !f60_rep && !f60_want.load(std::memory_order_relaxed) && frame_log != 2 && !d.check_n;
+#ifdef DKGL
+    sent &= test < 0 && !dkgl_test && !vs_compare;
+#endif
+    for (u32 turn = 0; sent && turn < 2; turn++) {  // (again when the ring went on to its next segment halfway)
+        const u32 epoch = ring_epoch;
+        for (u32 k = 0; k < n_arrays && sent; k++) {
+            const VertexArray &x = arrays[k];
+            const u32 bytes = vertex_array_bytes(x, count), addr = d.base + x.lo + x.stride * minv;
+            const u8 *src = pptr(addr);
+            if (!src || !pptr(addr + bytes - 1)) return true;
+            SentArray &e = sent_arrays[sent_slot(addr, bytes)];
+            if (e.serial == list_serial && e.epoch == ring_epoch && e.addr == addr && e.stride == x.stride && e.bytes == bytes) {
+                array_off[k] = e.off;
+                hw_same_bytes += bytes;
+                continue;
+            }
+            const u32 at = ring_alloc(bytes, 16);
+            if (at == ~0u) {
+                sent = false;
+                break;
+            }
+            memcpy(ring.ptr + at, src, bytes);
+            hw_sent_bytes += bytes;
+            e = {list_serial, ring_epoch, addr, x.stride, bytes, at};
+            array_off[k] = at;
+        }
+        if (epoch == ring_epoch) break;
+    }
+    for (u32 k = 0; k < n_arrays && !sent; k++) {
         const VertexArray &x = arrays[k];
         const u32 bytes = vertex_array_bytes(x, count);
         // (a kept frame drawn again: the bytes as they were, in the same order)
@@ -3966,8 +4035,13 @@ bool gl_draw(const Gx2Draw &d) {
         glGenBuffers(1, &hw_ubo);
     }
     glBindVertexArray(hw_vao);
-    if (hw_vdata.empty()) hw_vdata.resize(4);
-    const Upload vb = stream(GL_ARRAY_BUFFER, hw_vdata.data(), (u32)hw_vdata.size(), 16, hw_vbo);
+    Upload vb{ring.buf, 0};
+    if (sent) glBindBuffer(GL_ARRAY_BUFFER, ring.buf);
+    else {
+        if (hw_vdata.empty()) hw_vdata.resize(4);
+        vb = stream(GL_ARRAY_BUFFER, hw_vdata.data(), (u32)hw_vdata.size(), 16, hw_vbo);
+        hw_sent_bytes += hw_vdata.size();
+    }
     static const GLenum k_type[4] = {GL_BYTE, GL_UNSIGNED_BYTE, GL_SHORT, GL_FLOAT};
     u32 enabled = 0;
     for (u32 r = 0; r < 16; r++) {
@@ -4144,6 +4218,7 @@ bool gl_draw(const Gx2Draw &d) {
         }
     }
     const GLenum mode = d.topology == 1 ? GL_TRIANGLE_STRIP : d.topology == 2 ? GL_TRIANGLE_FAN : GL_TRIANGLES;
+    const GLenum index_type = d.index_u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE;
 #ifdef DKGL
     if (false && floats && mode != GL_TRIANGLES && d.count >= 3) {  // (a test) the strip or fan as the list of its triangles
         static std::vector<u16> tri;
@@ -4169,6 +4244,9 @@ bool gl_draw(const Gx2Draw &d) {
         for (u32 i = 0; i < d.count; i++) wide[i] = d.indexed ? (u16)(ip[i] - minv) : (u16)i;
         const Upload ib = stream(GL_ELEMENT_ARRAY_BUFFER, wide.data(), d.count * 2, 4, hw_ibo);
         glDrawElementsBaseVertex(mode, d.count, GL_UNSIGNED_SHORT, (const void *)(uintptr_t)ib.off, 0);
+    } else if (si && si->epoch == ring_epoch) {  // these indices are in the ring already (below), counted from 0
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ring.buf);
+        glDrawElementsBaseVertex(mode, d.count, index_type, (const void *)(uintptr_t)si->off, 0);
     } else if (d.indexed && minv) {
         // The indices counted from 0 here, and no base vertex: dkgl.cpp makes a base vertex the arrays' start moved back by base
         // times the stride, and with a stride not a multiple of 4 that start isn't aligned for the GPU's reads. game K's 2D and
@@ -4186,13 +4264,17 @@ bool gl_draw(const Gx2Draw &d) {
         else
             for (u32 i = 0; i < d.count; i++) rebased[i] = (u8)(ip[i] - minv);
         const Upload ib = stream(GL_ELEMENT_ARRAY_BUFFER, rebased.data(), d.count * isz, 4, hw_ibo);
-        glDrawElementsBaseVertex(mode, d.count, d.index_u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE, (const void *)(uintptr_t)ib.off, 0);
+        if (si && ib.buf == ring.buf) si->epoch = ring_epoch, si->off = ib.off;
+        glDrawElementsBaseVertex(mode, d.count, index_type, (const void *)(uintptr_t)ib.off, 0);
     } else
 #endif
     if (d.indexed) {
         const Upload ib = stream(GL_ELEMENT_ARRAY_BUFFER, ip, d.count * (d.index_u16 ? 2 : 1), 4, hw_ibo);
         // the copies start at vertex minv: the indices count from 0
-        glDrawElementsBaseVertex(mode, d.count, d.index_u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE, (const void *)(uintptr_t)ib.off, -(GLint)minv);
+#ifdef DKGL
+        if (si && ib.buf == ring.buf) si->epoch = ring_epoch, si->off = ib.off;  // (minv is 0 here)
+#endif
+        glDrawElementsBaseVertex(mode, d.count, index_type, (const void *)(uintptr_t)ib.off, -(GLint)minv);
     } else {
         glDrawArrays(mode, 0, d.count);
     }
@@ -4330,6 +4412,28 @@ void metal_guest_prewrite(u32 paddr, u32 size) {
 }
 
 void metal_writeback_all() { metal_guest_read(0, 0xffffffffu); }
+
+// The end of a command list, before the game hears of it. A game may have the GPU draw a small picture into its own memory and then copy it
+// with the CPU, and nothing says so: no cache operation is needed there, as the CPU never had those bytes. The library that makes Mii
+// faces does it in a game of 2011 (128x128 and two smaller levels, one after the other in a buffer, then copied together): the faces
+// came out as whatever was in that memory, no eyes and a pink haze round the head (2026-12-20). So what a list leaves in a small target
+// outside VRAM goes to memory at its end. One drawn over and over is an effect of every frame's, and the read of it a wait for the GPU:
+// not after 150 lists with no pause of a second.
+u32 wb_lists;  // for the log
+void metal_list_end() {
+    if (!active || !gl_ready) return;
+    static std::vector<std::pair<u32, u32>> now;
+    now.clear();
+    for (auto &t : targets) {
+        if (t->in_list != list_serial || !t->gpu_newer || t->depth || t->addr < 0x20000000u || t->bytes > 0x10000) continue;
+        if (g_frame > t->list_frame + 60) t->lists = 0;
+        t->list_frame = g_frame;
+        if (t->lists >= 150) continue;
+        t->lists++;
+        now.push_back({t->addr, t->bytes});
+    }
+    for (const auto &r : now) wb_lists += write_back_overlapping(r.first, r.second);
+}
 
 // A texture copy (GX TextureCopy) of a whole colour target, as on the Wii U (gx2_texture_copy): done by the GPU into a target at the
 // copy's destination, guest memory left as it was there (the destination is then newer than memory, written back if the CPU reads it). In
@@ -5547,7 +5651,9 @@ void report_stats() {
         wb_peek_gpu = 0, wb_peek_ns = 0;
         LOG("[gl] vertex programs on the GPU: %llu draws, %llu vertices; %llu draws left to the CPU; %zu vertex shaders\n",
             (unsigned long long)hw_draws, (unsigned long long)hw_verts, (unsigned long long)hw_fallbacks, vp_count);
-        hw_draws = hw_verts = hw_fallbacks = 0;
+        LOG("[gl] their vertices: %llu KB sent, %llu KB sent before by the same list\n", (unsigned long long)(hw_sent_bytes >> 10),
+            (unsigned long long)(hw_same_bytes >> 10));
+        hw_draws = hw_verts = hw_fallbacks = hw_sent_bytes = hw_same_bytes = 0;
         LOG("[gl] time in the last 10 s (ms): GL batches %llu (texture uploads %llu), presenting %llu (waiting in swap %llu); "
             "textures checked %.0f (%llu MB), decoded %.0f (%u)\n",
             (unsigned long long)(flush_ns / 1000000), (unsigned long long)(tex_upload_ns / 1000000), (unsigned long long)(present_ns / 1000000),
@@ -5595,9 +5701,9 @@ void report_stats() {
         tile_copies, part_fills);
     gpu_copies = alias_blits = depth_row_blits = 0;
     LOG("[gl] render targets: sampled as textures %llu; write-backs for CPU reads %u (and %u reads of a few tiles), for partial CPU writes %u; targets the CPU wrote %u "
-        "(definite) %u (cache flush)\n", (unsigned long long)rtt_samples, wb_reads, wb_peeks, wb_prewrites, up_definite, up_maybe);
+        "(definite) %u (cache flush), small targets at the end of a list %u\n", (unsigned long long)rtt_samples, wb_reads, wb_peeks, wb_prewrites, up_definite, up_maybe, wb_lists);
     rtt_samples = 0;
-    wb_reads = wb_peeks = wb_prewrites = up_definite = up_maybe = 0;
+    wb_reads = wb_peeks = wb_prewrites = up_definite = up_maybe = wb_lists = 0;
     LOG("[gl] shaders: %u stages made (%u failed), %zu pipelines; at start %u of %u from the last sessions, in %llu ms\n", compiled, compile_fails,
         pipes.size(), start_done, start_listed, (unsigned long long)start_ms);
 }

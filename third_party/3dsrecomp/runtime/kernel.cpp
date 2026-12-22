@@ -44,6 +44,15 @@ static u64 boot_ns;
 static std::shared_ptr<Process> self_process = std::make_shared<Process>();
 static std::shared_ptr<ResLimit> self_reslimit = std::make_shared<ResLimit>();
 u32 heap_size, linear_used;
+
+// What the process holds of the application's memory, as the 3DS counts it: its program's pages, its stack and what it has asked for. A
+// game may take all that is left at its start for its heap. It was a round 4 MB for the program: one whose program is 2.2 MB got a heap
+// 1.8 MB smaller than on a 3DS, ran out of it and stopped with a fatal error before its first picture (2026-12-20).
+static u32 memory_used() {
+    const auto pages = [](u32 n) { return (n + 0xFFFu) & ~0xFFFu; };
+    const u32 program = pages(g_game.text_size) + pages(g_game.ro_size) + pages(g_game.data_size + g_game.bss_size) + pages(g_game.stack_size) + 0x1000;
+    return program + heap_size + linear_used;
+}
 #ifndef __WIIU__
 static thread_local Thread *tls_thread;
 #endif
@@ -386,7 +395,12 @@ bool stop_for_exit(int wait_ms) {
     return false;
 }
 // the lock stop_for_exit kept, let go: each thread of the game that gets it parks (parked_here), where the frontend can end it
-void let_go_for_exit() { kmutex.unlock(); }
+// One that only computes asks the kernel for nothing: the flag its loops look at brings it here too (one was still running after 3 s, and
+// the game ended at HOME instead of the list). It stays up: rt_preempt parks before it would lower it.
+void let_go_for_exit() {
+    rt_preempt_flag = 1;
+    kmutex.unlock();
+}
 static void parked_here(Lock &lk) {
     if (!g_exiting.load(std::memory_order_relaxed)) return;
     lk.unlock();
@@ -1180,7 +1194,7 @@ static void svc_locked(CPU *c, u32 imm, Lock &lk) {
         u64 v = 0;
         if (type == 0) {  // memory usage by region
             // what is in use there, not the region's size: taken from the region's size, it leaves a game nothing free
-            const u64 app_used = std::min<u64>(g_game.app_memory, (u64)heap_size + linear_used + 0x00400000);
+            const u64 app_used = std::min<u64>(g_game.app_memory, (u64)memory_used());
             if (param == 1) v = app_used;              // application
             else if (param == 2) v = 0x00A00000;       // system
             else if (param == 3) v = 0x00200000;       // base
@@ -1198,7 +1212,7 @@ static void svc_locked(CPU *c, u32 imm, Lock &lk) {
     case 0x2B: {  // GetProcessInfo(handle=r1, type=r2)
         u32 type = c->r[2];
         u64 v = 0;
-        if (type == 0 || type == 2) v = heap_size + linear_used + 0x00400000;
+        if (type == 0 || type == 2) v = memory_used();
         else if (type == 20) v = mem::FCRAM_PADDR - mem::LINEAR_BASE;  // linear address offset
         c->r[1] = (u32)v;
         c->r[2] = (u32)(v >> 32);
@@ -1264,7 +1278,7 @@ static void svc_locked(CPU *c, u32 imm, Lock &lk) {
             bool limit = imm == 0x39;
             switch (name) {
             case 0: v = limit ? 0x18 : 0x18; break;                                   // priority
-            case 1: v = limit ? g_game.app_memory : heap_size + linear_used + 0x00400000; break;  // commit
+            case 1: v = limit ? g_game.app_memory : memory_used(); break;  // commit
             case 2: v = limit ? 32 : live.size(); break;  // (the ones still running: an ended thread gives its place back)
             case 3: v = limit ? 32 : 8; break;
             case 4: v = limit ? 32 : 8; break;
@@ -1285,6 +1299,7 @@ static void svc_locked(CPU *c, u32 imm, Lock &lk) {
             LOG("[svc] r%d-r%d: %08x %08x %08x %08x\n", i, i + 3, c->r[i], c->r[i + 1], c->r[i + 2], c->r[i + 3]);
         for (u32 a = c->r[13]; a < c->r[13] + 0x80; a += 16)
             LOG("[svc] stack %08x: %08x %08x %08x %08x\n", a, r32(a), r32(a + 4), r32(a + 8), r32(a + 12));
+        log_calls();
         // Said first, as the screen shows only the start: the last thing the game asked for was a system archive its build lacks, and it has
         // opened nothing since. Three testers' game T stopped here with only the numbers below (2026-11-10 to 12): the bad-word list.
         if (const u64 tid = g_missing_system_archive)
@@ -1366,6 +1381,76 @@ std::string kstats_report(u64 frames) {
 
 volatile u32 svcs;
 
+// What the game asked of the system last, for the log when it stops by its own hand (err:f, Break): "out of resources" says nothing of
+// which. Kept all the time, as nothing says beforehand that it will: three short rings, a few words a call. Not kept: the calls made
+// thousands of times a second (waits, locks, the clock), unless they were refused. A service's request has one line however often it is
+// made (its last arguments and how many times), or a frame's cache flushes would push everything else out.
+namespace {
+struct Call {
+    char service[12];  // empty: an SVC
+    u32 num, lr, in[4], result, out, times;
+};
+template <int N> struct Calls {
+    Call c[N];
+    u32 n;
+    void add_once(const Call &x) {  // the same request with the same answer: its line goes to the end, counted
+        const u32 have = std::min<u32>(n, N);
+        for (u32 i = 0; i < have; i++) {
+            const u32 at = (n - 1 - i) % N;
+            if (c[at].num != x.num || c[at].result != x.result || c[at].lr != x.lr || strcmp(c[at].service, x.service)) continue;
+            const u32 times = c[at].times + 1;
+            for (u32 k = i; k; k--) c[(n - 1 - k) % N] = c[(n - k) % N];
+            c[(n - 1) % N] = x, c[(n - 1) % N].times = times;
+            return;
+        }
+        c[n++ % N] = x;
+    }
+    void add(const Call &x) {
+        if (n) {
+            Call &l = c[(n - 1) % N];
+            if (l.num == x.num && l.lr == x.lr && l.result == x.result && !strcmp(l.service, x.service) && l.in[1] == x.in[1]) {
+                l.times++;
+                return;
+            }
+        }
+        c[n++ % N] = x;
+    }
+    void say(const char *what) const {
+        LOG("[calls] %s, oldest first (%u):\n", what, n);
+        for (u32 i = n > N ? n - N : 0; i < n; i++) {
+            const Call &x = c[i % N];
+            if (x.service[0])
+                LOG("[calls]   %s %08x (%08x %08x %08x) -> %08x, %08x x%u\n", x.service, x.num, x.in[0], x.in[1], x.in[2], x.result, x.out, x.times);
+            else
+                LOG("[calls]   svc %02x lr %08x (%08x %08x %08x %08x) -> %08x, %08x x%u\n", x.num, x.lr, x.in[0], x.in[1], x.in[2], x.in[3], x.result, x.out, x.times);
+        }
+    }
+};
+Calls<48> last_svcs;
+Calls<32> last_requests, last_refused;
+bool often(u32 imm) {
+    switch (imm) {
+    case 0x09: case 0x0A: case 0x11: case 0x13: case 0x14: case 0x16: case 0x18: case 0x19: case 0x1D: case 0x22: case 0x23: case 0x24: case 0x25:
+    case 0x28: case 0x32: case 0x35: case 0x37: return true;
+    }
+    return false;
+}
+}  // namespace
+void note_request(const char *service, const IPC &ipc) {
+    Call x{};
+    snprintf(x.service, sizeof x.service, "%s", service);
+    x.num = ipc.word(0), x.in[0] = ipc.word(1), x.in[1] = ipc.word(2), x.in[2] = ipc.word(3);
+    x.result = r32(ipc.buf + 4), x.out = r32(ipc.buf + 8), x.times = 1;
+    last_requests.add_once(x);
+    if (x.result & 0x80000000u) last_refused.add_once(x);
+}
+void log_calls() {
+    last_refused.say("the last the system refused");
+    last_requests.say("the last requests to its services");
+    last_svcs.say("the last system calls");
+    LOG("[calls] memory: %u KB of heap and %u KB of linear in use, of %u KB; %zu threads\n", heap_size >> 10, linear_used >> 10, (u32)(g_game.app_memory >> 10), live.size());
+}
+
 void svc_dispatch(CPU *c, u32 imm) {
     while (lock_wanted.load(std::memory_order_relaxed)) std::this_thread::yield();  // lock_soon's caller first
     Lock lk(kmutex);
@@ -1380,8 +1465,14 @@ void svc_dispatch(CPU *c, u32 imm) {
     if (svclog >= 0 && (svclog == 0 || current_thread()->id == (u32)svclog))
         LOG("[svc %u] %02x lr=%08x r0=%08x r1=%08x r2=%08x r3=%08x\n", current_thread()->id, imm, c->r[14], c->r[0],
             c->r[1], c->r[2], c->r[3]);
+    Call call{{}, imm, c->r[14], {c->r[0], c->r[1], c->r[2], c->r[3]}, 0, 0, 1};
     svc_locked(c, imm, lk);
     t->in_svc = -1;
+    call.result = c->r[0], call.out = c->r[1];
+    if (imm == 0x39 || imm == 0x3A) call.in[1] = r32(call.in[2]), call.out = r32(call.in[0]);  // (the first limit asked for, and its value)
+    const bool value = imm == 0x0A || imm == 0x11 || imm == 0x28;  // (their r0 is no result)
+    if (!often(imm)) last_svcs.add(call);
+    if (!value && (call.result & 0x80000000u)) last_refused.add_once(call);
 }
 
 // The guest functions (f_<address>) on a thread's host stack, innermost first: a thread that spins without SVCs

@@ -82,6 +82,7 @@ struct Material {
     float constant[6][4]{};
     float buffer[4]{0.0f, 0.0f, 0.0f, 1.0f};
     int texture[3]{-1, -1, -1};
+    std::string missing[3]; // The name of a texture its own scene doesn't have: a language's scene may (Parse).
     u8 wrap[3][2]{{2, 2}, {2, 2}, {2, 2}}; // 0 clamp; 1 nothing outside the texture (its border, clear); 2 repeat; 3 mirror
     Coordinator coord[3];
     std::vector<Stage> stages;
@@ -834,6 +835,8 @@ inline Material ReadMaterial(const Reader& r, std::size_t at, std::size_t end,
         const auto found = std::find(texture_names.begin(), texture_names.end(), wanted);
         if (found != texture_names.end() && !wanted.empty()) {
             m.texture[i] = static_cast<int>(found - texture_names.begin());
+        } else {
+            m.missing[i] = wanted;
         }
         // The sampler's settings sit in the mapper as the GPU command that sets them.
         for (std::size_t o = 0; o < 0x80; o += 4) {
@@ -1367,7 +1370,8 @@ inline std::shared_ptr<Model> Parse(const std::vector<u8>& banner) {
     for (const int index : preference) {
         if (std::shared_ptr<Model> title = scene(index); title != nullptr) {
             if (title->meshes.empty()) {
-                // Textures alone: they take the place of the shared scene's textures of the same names.
+                // Textures alone: they take the place of the shared scene's textures of the same names. Or the shared scene has
+                // none of that name, only a material that asks for it (a game of 2011: its title came out as a white box).
                 if (model == nullptr) {
                     continue;
                 }
@@ -1375,6 +1379,20 @@ inline std::shared_ptr<Model> Parse(const std::vector<u8>& banner) {
                     for (std::size_t j = 0; j < model->textures.size(); ++j) {
                         if (j < model->texture_names.size() && model->texture_names[j] == title->texture_names[i]) {
                             model->textures[j] = title->textures[i];
+                        }
+                    }
+                    int added = -1;
+                    for (Material& material : model->materials) {
+                        for (int k = 0; k < 3; ++k) {
+                            if (material.missing[k].empty() || material.missing[k] != title->texture_names[i]) {
+                                continue;
+                            }
+                            if (added < 0) {
+                                added = static_cast<int>(model->textures.size());
+                                model->textures.push_back(title->textures[i]);
+                                model->texture_names.push_back(title->texture_names[i]);
+                            }
+                            material.texture[k] = added;
                         }
                     }
                 }

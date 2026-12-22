@@ -11,6 +11,7 @@ plays it. Nothing is made on a PC.
 | [Get started](Get-started.md) | The first game, the folders, the optional files from your 3DS |
 | [What works](Features.md) | Every feature, and where saves, mods, cheats and the rest go |
 | [With the PC tool](PC-tool.md) | What 3ds-nx's tool adds: layouts, shaders made ahead, saves |
+| [DS games](DS-games.md) | `.nds` files, in the same list |
 | [Files and folders](Files-and-folders.md) | Where everything goes on the card, and what the program writes |
 | [Updates and DLC](Updates-and-DLC.md) | How they must be to be recognised (no structure is needed), and how they are matched to their game |
 | [Encrypted games](Encrypted-games.md) | Yellow games, the files from your 3DS, installing |

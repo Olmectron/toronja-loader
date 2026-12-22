@@ -66,6 +66,7 @@ int Program::switch8_index(u32 t) {
         if (!img.read32(t + 4 * k, w[k])) return -1;
     if (w[0] != 0xE55EC001) return -1;
     const u32 r = w[1] >> 16 & 15;
+    if (w[2] >> 28 == 3) std::swap(w[2], w[3]);  // (the two loads come in either order: the other way in a game of 2011)
     const bool is = r < 12 && w[1] == (0xE150000C | r << 16) && w[2] == (0x27DE000C | r << 12) && w[3] == (0x37DE0000 | r << 12 | r) &&
                     w[4] == (0xE08EC080 | r) && w[5] == 0xE12FFF1C;
     return is ? (int)r : -1;
@@ -270,18 +271,42 @@ bool Program::thumb_table(const Ins &i, std::vector<u32> &t) {
     for (u32 k = 0; k < 4; k++)
         if (!img.read16(a - 2 * (k + 1), h[k])) return false;
     if (h[0] != (0x1800 | rx << 6 | rx << 3 | rx) && h[0] != (0x0040 | rx << 3 | rx)) return false;
+    // the other form, with the table's address from an adr: adr rB, table; ldrb rX, [rB, rI]; adds rX, rX, rX; add pc, rX
+    if ((h[1] & 0xFE07) == (0x5C00 | rx) && (h[2] & 0xFF00) == (0xA000 | (h[1] >> 3 & 7) << 8)) {
+        const u32 ri = h[1] >> 6 & 7, at = ((a - 6 + 4) & ~3u) + (h[2] & 0xFF) * 4;
+        u32 n = 0;
+        if (ri == (h[1] >> 3 & 7)) return false;
+        for (u32 back = 4; back < 14 && !n; back++) {
+            if (!img.read16(a - 2 * back, p)) break;
+            if ((p & 0xFF00) != (0x2800 | ri << 8)) continue;
+            for (u32 f = a - 2 * back + 2; f < a - 6; f += 2)
+                if (img.read16(f, q) && ((q & 0xFF00) == 0xD200 || q == 0xD300)) {  // (bcc over a b to the default, when that is far)
+                    n = p & 0xFF;
+                    break;
+                }
+            break;
+        }
+        for (u32 x = 0; x < n; x++) {
+            u32 v;
+            if (!img.read8(at + x, v) || !img.in_text(a + 4 + 2 * v)) return false;
+            t.push_back((a + 4 + 2 * v) | 1);
+        }
+        return n != 0;
+    }
     u32 size, k;
     if ((h[1] & 0xF83F) == (0x7800 | rx << 3 | rx)) size = 1, k = h[1] >> 6 & 31;
     else if ((h[1] & 0xF83F) == (0x8800 | rx << 3 | rx)) size = 2, k = (h[1] >> 6 & 31) * 2;
     else return false;
-    if (h[2] != (0x4478 | rx) || (h[3] & 0xFFC7) != (size == 1 ? rx : (0x0040 | rx))) return false;
-    const u32 ri = h[3] >> 3 & 7;
+    if (h[2] != (0x4478 | rx)) return false;
+    const bool own = size == 1 && (h[3] & 0xFFC7) != rx;  // (no movs: the index is in rX already)
+    if (size == 2 && (h[3] & 0xFFC7) != (0x0040 | rx)) return false;
+    const u32 ri = own ? rx : h[3] >> 3 & 7;
     u32 n = 0;
-    for (u32 back = 5; back < 14; back++) {
+    for (u32 back = own ? 4 : 5; back < 14; back++) {
         if (!img.read16(a - 2 * back, p)) break;
         if ((p & 0xFF00) != (0x2800 | ri << 8)) continue;
-        for (u32 f = a - 2 * back + 2; f < a - 8; f += 2)
-            if (img.read16(f, q) && (q & 0xFF00) == 0xD200) {
+        for (u32 f = a - 2 * back + 2; f < (own ? a - 6 : a - 8); f += 2)
+            if (img.read16(f, q) && ((q & 0xFF00) == 0xD200 || q == 0xD300)) {  // (bcc over a b to the default, when that is far)
                 n = p & 0xFF;
                 break;
             }
@@ -352,6 +377,24 @@ bool Program::saves_lr(u32 key) {
         if (th) return (w & 0xFF00) == 0xB500;
         if ((w & 0xFFFF4000) == 0xE92D4000 || w == 0xE52DE004) return true;
         if ((w & 0xFFF00FF0) != 0xE1A00000 || (w >> 12 & 15) >= 13) return false;  // (mov rd, rm may come first)
+    }
+    return false;
+}
+
+// whether the instruction before key's is one nothing runs on from: bx, a pop into pc, b. Up to 8 words can be between them, constants
+// or padding: none that would always run
+bool Program::follows_end(u32 key) {
+    const u32 a = key & ~1u;
+    u32 w;
+    if (!img.in_text(a) || (!(key & 1) && a & 3)) return false;
+    if (key & 1) {
+        if (!img.read32((a - 2) & ~3u, w)) return false;
+        const u32 h = a & 2 ? w & 0xFFFF : w >> 16;
+        return (h & 0xFF87) == 0x4700 || (h & 0xFF00) == 0xBD00;
+    }
+    for (u32 k = 1; k <= 9 && img.read32(a - 4 * k, w); k++) {
+        if (w >> 28 != 0xE) continue;
+        return (w & 0xFFFFFFF0) == 0xE12FFF10 || (w & 0xFFFF8000) == 0xE8BD8000 || w == 0xE49DF004 || w >> 24 == 0xEA;
     }
     return false;
 }
@@ -538,7 +581,22 @@ void Program::find_safe_ranges(u32 text_size) {
             sp |= (w[j] & 0xFFFFFFF0) == 0xE1A0D000, ret |= w[j] == 0xE12FFF1E, ldm |= (w[j] >> 25 & 7) == 4 && w[j] & 1 << 20 && w[j] & 1 << 14;
         return sp && ret && ldm;
     };
+    // or one function that does both: it leaves its registers, sp and lr in r0's buffer, takes r1's and returns, on the other stack
+    const auto swaps = [&](u32 k) {
+        if ((w[k] & 0xFFDF6000) != 0xE8806000) return false;
+        bool loaded = false;
+        for (u32 j = k + 1; j < std::min(k + 7, n); j++) {
+            if (w[j] == 0xE12FFF1E) return loaded;
+            if ((w[j] >> 25 & 7) != 4 && (w[j] >> 25 & 7) != 6) return false;  // (nothing but the two register files)
+            loaded |= (w[j] & 0xFFDF6000) == 0xE8916000;
+        }
+        return false;
+    };
     for (u32 k = 0; k < n; k++) {
+        if (swaps(k)) {
+            safe.assign(1, {0, ~0u});
+            return;
+        }
         const u32 t = target(k);
         if (t == ~0u || !is_setjmp(t)) continue;
         for (u32 j = k + 1; j < std::min(k + 17, n); j++)
@@ -677,6 +735,13 @@ void Program::discover() {
             u32 v;
             memcpy(&v, s.data + o, 4);
             mark(v, CAND);
+        }
+        // and in tables with no padding, where a pointer can be at a halfword: only to what follows a return or a jump, as any two
+        // halfwords of text or sound can look like an address
+        for (u32 o = 2; o + 4 <= s.len; o += 4) {
+            u32 v;
+            memcpy(&v, s.data + o, 4);
+            if (follows_end(v)) mark(v, CAND);
         }
     }
     // every candidate by address: a function if it decodes and runs to an end

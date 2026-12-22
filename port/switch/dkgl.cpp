@@ -106,7 +106,10 @@ void dk_error(void *, const char *context, DkResult result, const char *message)
     // (a warning comes through here as well, with DkResult_Success: drako3d's at dkSwapchainCreate came at every start, and every
     // second start then ran with the trace on, Switch 2, 2026-12-15. Only a refusal marks the next start)
     if (result != DkResult_Success && !said) trace_next_start();
-    if (said++ < 60) LOG("[dk] error %d in %s: %s\n", (int)result, context ? context : "?", message ? message : "");
+    // (drako3d tells a GPU fault in many lines, after this one: all of them are wanted, whatever was said before)
+    static u32 upto = 60;
+    if (message && strstr(message, "entered error state")) upto = said + 400;
+    if (said++ < upto) LOG("[dk] error %d in %s: %s\n", (int)result, context ? context : "?", message ? message : "");
 }
 
 // (what: for the log, so an address the GPU faults at can be placed)
@@ -194,10 +197,18 @@ u32 ev_count;
         if (g_frame >= (u64)ev_from && g_frame < (u64)ev_to && ev_count < 3000) ev_count++, LOG("[ev] " __VA_ARGS__); \
     } while (0)
 
+// Command memory on the Switch 2 is kept out of the GPU's cache, as drako3d keeps its own ring: OunceWakerHD (6520a45) and
+// Dusklight-NX2 report the queue faulting within a few frames with it cached.
+#ifdef DKGL_DRAKO
+constexpr u32 CMD_FLAGS = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached;
+#else
+constexpr u32 CMD_FLAGS = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+#endif
+
 void cmd_more(void *, DkCmdBuf c, size_t min_size) {
     EV("cmd_more %zu\n", min_size);
     const u32 size = align_up((u32)std::max<size_t>(min_size, 1u << 20), DK_MEMBLOCK_ALIGNMENT);
-    DkMemBlock b = make_block(size, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, "more command memory");
+    DkMemBlock b = make_block(size, CMD_FLAGS, "more command memory");
     cmd_extra.push_back(b);
     dkCmdBufAddMemory(c, b, 0, size);
 }
@@ -2744,7 +2755,7 @@ bool dk_start() {
     dkCmdBufMakerDefaults(&cm, dev);
     cm.cbAddMem = cmd_more;
     cmd = dkCmdBufCreate(&cm);
-    cmd_mem = make_block(CMD_SLICES * CMD_SLICE, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, "command memory");
+    cmd_mem = make_block(CMD_SLICES * CMD_SLICE, CMD_FLAGS, "command memory");
     desc_mem = make_block(MAX_IMAGE_DESC * sizeof(DkImageDescriptor) + MAX_SAMPLER_DESC * sizeof(DkSamplerDescriptor),
                           DkMemBlockFlags_CpuUncached | (l2 & 4 ? DkMemBlockFlags_GpuUncached : DkMemBlockFlags_GpuCached), "descriptors");
     readback_mem = make_block(READBACK_SIZE, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, "read-backs");

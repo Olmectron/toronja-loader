@@ -11,7 +11,7 @@
 
 namespace translator {
 
-constexpr uint32_t k_translator = 3;  // of the code this writes: a file written by another one is written again
+constexpr uint32_t k_translator = 6;  // of the code this writes: a file written by another one is written again
 
 struct Range {
     uint32_t lo, hi;

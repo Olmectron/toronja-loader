@@ -16,6 +16,7 @@
 #include <thread>
 
 #include "../direct/install.h"
+#include "../direct/nds.h"
 #include "../direct/system_files.h"
 #include "../direct/wide.h"
 #include "game_module.h"
@@ -190,6 +191,21 @@ void draw_icon(Canvas &c, int x, int y, const Bytes &smdh) {  // 48x48: tiles of
         }
 }
 
+// a DS game's, 32x32, in the same 48x48 (each pixel one and a half: the two beside it mixed)
+void draw_nds_icon(Canvas &c, int x, int y, const std::vector<u32> &icon) {
+    c.round_rect(x, y, 48, 48, 6, S_LINE);
+    if (icon.size() != 32 * 32) return;
+    for (int j = 0; j < 48; j++)
+        for (int i = 0; i < 48; i++) {
+            u32 sum[4] = {};
+            for (int k = 0; k < 4; k++) {
+                const u32 p = icon[((j * 2 + (k >> 1)) / 3) * 32 + (i * 2 + (k & 1)) / 3];
+                if (p >> 24) sum[0] += p & 0xFF, sum[1] += p >> 8 & 0xFF, sum[2] += p >> 16 & 0xFF, sum[3]++;
+            }
+            if (sum[3] > 1) c.px[(size_t)(y + j) * c.stride + x + i] = 0xFF000000u | sum[2] / sum[3] << 16 | sum[1] / sum[3] << 8 | sum[0] / sum[3];
+        }
+}
+
 #ifndef __SWITCH2__
 constexpr const char *k_icon_needs = "it needs signature patches in the console's custom firmware, and reads the console's own keys from switch/prod.keys "
                                      "(Lockpick_RCM makes that file) only to encrypt the icon's files.";
@@ -202,7 +218,7 @@ struct Listed {
     u64 size;
 };
 bool game_file(const std::string &n) {
-    for (const char *e : {".3ds", ".cci", ".cia", ".cxi"})
+    for (const char *e : {".3ds", ".cci", ".cia", ".cxi", ".nds"})
         if (n.size() > 4 && !strcasecmp(n.c_str() + n.size() - 4, e)) return true;
     return false;
 }
@@ -228,6 +244,12 @@ struct Menu {
     Screen s;
     Folders folders;
     Library lib;
+    std::vector<NdsGame> nds;  // the DS's
+    struct Row {               // the list: both, by name
+        bool ds;
+        size_t k;
+    };
+    std::vector<Row> rows;
     bool asked = false;  // a game asked for by its name (nx2-flow, an icon): leaving goes back there, not to the list
 
     std::string no_system;  // the 3DS's own files that games may need and the card lacks (system_files.h)
@@ -238,13 +260,20 @@ struct Menu {
         // (a USB drive is only touched when the player named a folder of one)
         const auto all = folders.sources();
         if (std::any_of(all.begin(), all.end(), usb::on_drive)) usb_there(usb_why);
-        wait_for(s, "Toronja Loader", "Looking for 3DS games on the card...", false,
-                 [&](std::atomic<int> &p, const std::atomic<bool> &stop, std::string &) { 
+        wait_for(s, "Toronja Loader", "Looking for games on the card...", false,
+                 [&](std::atomic<int> &p, const std::atomic<bool> &stop, std::string &) {
                      lib.scan(folders, counter(p, stop));
+                     nds = scan_nds(folders, counter(p, stop));
                      if (const int n = bring_system_files(folders, lib.keys)) LOG("[menu] %d of the 3DS's own files taken from its copy on the card\n", n);
                      no_system = missing_system_files(folders);
                      return true;
                  }, why);
+        rows.clear();
+        for (size_t k = 0, n = 0; k < lib.games.size() || n < nds.size();) {
+            const bool ds = k == lib.games.size() || (n < nds.size() && strcasecmp(nds[n].name.c_str(), lib.games[k].name.c_str()) < 0);
+            rows.push_back({ds, ds ? n++ : k++});
+        }
+        LOG("[menu] %zu DS games\n", nds.size());
         LOG("[menu] %zu games, %zu updates or DLC without theirs, %zu files left out; keys missing: %s; %zu seeds; AES and SHA-256 %s\n", lib.games.size(),
             lib.alone.size(), lib.bad.size(), lib.keys.missing().empty() ? "none" : lib.keys.missing().c_str(), lib.keys.seeds.size(),
             crypto_works() ? "right" : "WRONG");
@@ -277,7 +306,7 @@ struct Menu {
             s.show([&](Canvas &c) {
                 const std::string where = at.empty() ? "Folders" : (usb::on_drive(at) ? "USB:" : "SD:") + (at.find('/') == at.npos ? "/" : at.substr(at.find('/')));
                 head(c, where.size() > 34 ? "..." + where.substr(where.size() - 31) : where, n && !at.empty() ? std::to_string(k + 1) + "/" + std::to_string(n) : "");
-                if (!n) c.text(50, 113, "No folders or 3DS games here.", S_DIM);
+                if (!n) c.text(50, 113, "No folders or games here.", S_DIM);
                 for (int i = top; i < n && i < top + k_rows; i++) {
                     const int y = 100 + 44 * (i - top);
                     if (i == k) c.round_rect(30, y, 1220, 42, 8, S_ROW);
@@ -641,19 +670,25 @@ struct Menu {
         }
     }
 
-    void choose(Title &t) {
+    // until a game is ready to start: a 3DS's in t, or a DS's file returned
+    std::string choose(Title &t) {
         look();
+        struct statvfs v = {};
+        const u64 room = statvfs("sdmc:/", &v) ? ~0ull : (u64)v.f_bavail * v.f_frsize;
+        if (room < 64u << 20)
+            say(s, "The card is full", "There is " + megabytes(room) + " free on the card. Games can't save or keep their files like this, and may stop or run badly.\n\nMake some room on it first.");
         int at = 0;
-        u64 last = 0;
+        std::string last;  // (a title id, or a DS game's file)
         if (FILE *f = fopen("sdmc:/3ds-nx/last.txt", "r")) {
-            char b[32] = {};
-            if (fgets(b, sizeof b, f)) last = strtoull(b, nullptr, 16);
+            char b[512] = {};
+            if (fgets(b, sizeof b, f)) last = b;
+            while (!last.empty() && (u8)last.back() < ' ') last.pop_back();
             fclose(f);
         }
-        for (size_t k = 0; k < lib.games.size(); k++)
-            if (lib.games[k].id == last) at = (int)k;
+        for (size_t k = 0; k < rows.size(); k++)
+            if (last == (rows[k].ds ? nds[rows[k].k].path : hex16(lib.games[rows[k].k].id))) at = (int)k;
         for (;;) {
-            const int n = (int)lib.games.size();
+            const int n = (int)rows.size();
             at = std::clamp(at, 0, std::max(n - 1, 0));
             const int k_rows = usb_why.empty() && no_system.empty() ? 8 : 7;
             const int top = std::clamp(at - k_rows / 2, 0, std::max(n - k_rows, 0));
@@ -661,16 +696,23 @@ struct Menu {
                 head(c, "Toronja Loader", n ? std::to_string(at + 1) + "/" + std::to_string(n) : "");
                 if (!n) {
                     int y = 120;
-                    for (const std::string &l : wrapped("No 3DS games were found.\n\nPut them in the card's roms/3ds folder (or 3ds-nx/roms): .3ds, .cci, .cxi or .cia files. "
-                                                        "Updates and DLC go there too, as .cia.\n\nWith  -  you can go through the card's folders and a USB drive's to find them.", 74))
+                    for (const std::string &l : wrapped("No games were found.\n\nPut them in the card's 3ds-nx/roms folder (or roms/3ds and roms/nds): .3ds, .cci, .cxi or .cia files, "
+                                                        "and .nds for the DS's. Updates and DLC go there too, as .cia.\n\nWith  -  you can go through the card's folders and a USB drive's to find them.", 74))
                         c.text(40, y, l.c_str(), S_TEXT), y += 28;
                 }
                 if (!usb_why.empty()) c.text(40, 636, plain_name("USB drive: " + usb_why, 74).c_str(), S_WARN);
                 else if (!no_system.empty()) c.text(40, 636, plain_name("No " + no_system + " of your 3DS on the card: games get an open stand-in", 74).c_str(), S_DIM);
                 for (int k = top; k < n && k < top + k_rows; k++) {
-                    const Game &g = lib.games[k];
                     const int y = 96 + 69 * (k - top);
                     if (k == at) c.round_rect(30, y, 1220, 66, 10, S_ROW);
+                    if (rows[k].ds) {
+                        const NdsGame &g = nds[rows[k].k];
+                        draw_nds_icon(c, 42, y + 9, g.icon);
+                        c.text(110, y + 14, plain_name(g.name, 66).c_str(), k == at ? S_HI : S_TEXT);
+                        c.text(110, y + 38, plain_name("DS" + (g.maker.empty() ? "" : "  " + g.maker), 66).c_str(), S_DIM);
+                        continue;
+                    }
+                    const Game &g = lib.games[rows[k].k];
                     draw_icon(c, 42, y + 9, g.icon);
                     const bool good = g.problem.empty(), locked = !good || g.encrypted();  // (yellow: not to be played as it is)
                     const std::string parts = good ? parts_of(g) : "encrypted, and the files to open it are missing: A says which";
@@ -687,6 +729,11 @@ struct Menu {
             if (down & (HidNpadButton_L | HidNpadButton_ZL)) at -= k_rows;
             if (down & (HidNpadButton_R | HidNpadButton_ZR)) at += k_rows;
             u64 id = 0;
+            const auto start_nds = [](const std::string &path) {
+                const std::string line = path + "\n";
+                write_file("sdmc:/3ds-nx/last.txt", line.data(), line.size());
+                return path;
+            };
             if (down & HidNpadButton_Minus) {
                 const std::string file = browse();
                 if (file.empty()) {
@@ -694,6 +741,7 @@ struct Menu {
                     continue;
                 }
                 folders.add_source(file.substr(0, file.rfind('/')));
+                if (is_nds(file)) return start_nds(file);
                 look();
                 const Game *const there = lib.find(file);
                 if (!there) {
@@ -702,16 +750,28 @@ struct Menu {
                         "This is a game's update or its DLC: it is used with the game when the game is in the list, which looks in this folder too now.");
                     continue;
                 }
-                at = (int)(there - lib.games.data()), id = there->id;
+                for (size_t k = 0; k < rows.size(); k++)
+                    if (!rows[k].ds && rows[k].k == (size_t)(there - lib.games.data())) at = (int)k;
+                id = there->id;
             } else {
                 if (down & HidNpadButton_Y || !n || !(down & (HidNpadButton_A | HidNpadButton_X))) continue;
-                at = std::clamp(at, 0, n - 1), id = lib.games[at].id;
+                at = std::clamp(at, 0, n - 1);
+                if (rows[at].ds) {
+                    const NdsGame &g = nds[rows[at].k];
+                    if (!(down & HidNpadButton_X)) return start_nds(g.path);
+                    say(s, g.name, g.path.substr(g.path.find('/')) + "\n\nA DS game has nothing to choose before it starts. Its options (the screens' layout, the 3D's "
+                                   "resolution, what is shown) are in the menu inside the game: press + and - together.\n\nIts save is 3ds-nx/saves/ds/<the "
+                                   "file's name>.sav, as a flash card's.");
+                    continue;
+                }
+                id = lib.games[rows[at].k].id;
             }
-            if (!lib.games[at].problem.empty()) {
-                no_keys(lib.games[at].name, lib.games[at].problem);
+            const Game &here = lib.games[rows[at].k];
+            if (!here.problem.empty()) {
+                no_keys(here.name, here.problem);
                 continue;
             }
-            if (!(down & HidNpadButton_X) && lib.games[at].encrypted() && !install_all(id)) continue;
+            if (!(down & HidNpadButton_X) && here.encrypted() && !install_all(id)) continue;
             if (down & HidNpadButton_X && !options(id)) continue;
             const Game *g = lib.find(hex16(id));
             if (!g) continue;
@@ -720,7 +780,7 @@ struct Menu {
             if (ready_or_ask(id, t, why)) {
                 const std::string line = hex16(id) + "\n";
                 write_file("sdmc:/3ds-nx/last.txt", line.data(), line.size());
-                return;
+                return "";
             }
             if (why.empty()) continue;
             LOG("[menu] %s: %s\n", name.c_str(), why.c_str());
@@ -731,9 +791,13 @@ struct Menu {
 
 }  // namespace
 
-void choose(Title &t) {
+std::string choose(Title &t) {
     Menu m;
-    m.choose(t);
+    return m.choose(t);
+}
+bool usb_ready(std::string &why) {
+    Menu m;
+    return m.usb_there(why);
 }
 
 bool open(const std::string &what, const Asked &asked, Title &t, std::string &why) {

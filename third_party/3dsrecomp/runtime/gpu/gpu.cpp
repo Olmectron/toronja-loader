@@ -733,7 +733,9 @@ void ensure_init() {
     if (!inited) init();
 }
 
+u32 list_serial;
 void process_command_list(u32 paddr, u32 size_bytes) {
+    list_serial++;
     ensure_init();
     metal_poll();
     texcache_new_epoch();
@@ -745,6 +747,9 @@ void process_command_list(u32 paddr, u32 size_bytes) {
     const double t0 = g_stats || hitch_ms ? now_ms() : 0;
     cmd_run(paddr, size_bytes);
     raster_flush();
+#ifdef __SWITCH__
+    metal_list_end();
+#endif
     if (hitch_ms) {
         // command lists that took long enough to delay a frame (GPU_HITCH_MS=<threshold>)
         static double worst = 0;

@@ -1,5 +1,6 @@
 // APT: applet manager. Only the application slot exists; the home menu and the applets are absent (library applets
 // run as HLE, system applets such as the browser close as soon as they start).
+#include <atomic>
 #include <chrono>
 #include <deque>
 #include <thread>
@@ -261,6 +262,29 @@ void apt_notify(u32 signal) {
     apt.notif->signal();
 }
 
+// The lid. Closed, a 3DS asks the game whether it may sleep (3); a game that accepts is told that it does (5) and waits until the lid
+// is opened (6), and one that refuses goes on (music with the lid closed). Opened before it answered: the question is taken back (4).
+// ptm's GetShellState tells the lid at any time, for a game that only looks at it. Nothing of ours stops meanwhile.
+static std::atomic<bool> lid_is_closed{false};
+static bool lid_asleep;  // (kmutex) the game accepted and was told
+bool lid_closed() { return lid_is_closed; }
+void lid_set(bool closed) {
+    Lock lk(kmutex);
+    if (closed == lid_is_closed) return;
+    lid_is_closed = closed;
+    if (closed) lid_asleep = false;
+    if (apt.initialized) apt_notify(closed ? 3 : lid_asleep ? 6 : 4);
+    if (!closed) lid_asleep = false;
+    LOG("[apt] the lid: %s\n", closed ? "closed, the game is asked whether it sleeps" : "open");
+    schedule_async();
+}
+static void lid_reply(u32 reply) {  // 0 no, 1 yes, 2 later (it answers again)
+    LOG("[apt] sleep: the game answers %s\n", reply == 1 ? "yes" : reply == 2 ? "later" : "no");
+    if (reply != 1 || !lid_is_closed || lid_asleep) return;
+    lid_asleep = true;
+    apt_notify(5);
+}
+
 struct AptService : Service {
     using Service::Service;
     void handle(IPC &ipc) override {
@@ -371,7 +395,11 @@ struct AptService : Service {
             ipc.ok(2);
             ipc.set(2, 1);
             break;
-        case 0x003E:  // ReplySleepQuery (APT:U numbering)
+        case 0x003E:  // ReplySleepQuery(app_id, reply)
+            lid_reply(ipc[2]);
+            ipc.ok();
+            break;
+        case 0x003F:  // ReplySleepNotificationComplete
         case 0x0040:  // SendCaptureBufferInfo
         case 0x0043:  // NotifyToWait
         case 0x003B:  // ReplySleepQuery

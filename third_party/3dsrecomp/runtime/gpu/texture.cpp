@@ -106,15 +106,21 @@ static inline u32 decode_texel(const u8 *tile, u32 x, u32 y, u32 fmt) {
 }
 
 // was: the bytes the picture in out was decoded from, or null. With it, only the 8x8 tiles whose bytes differ are decoded.
-// Returns how many tiles were.
-static u32 decode_tiles(const u8 *src, const u8 *was, u32 w, u32 h, u32 fmt, u32 *out, std::vector<u16> *rows = nullptr) {
+// Returns how many tiles were. They are copied there first and decoded from the copy: the game's CPU may be writing the texture meanwhile (a
+// video's next picture), and a tile decoded before what `was` kept of it stayed wrong until it changed again, a strip of the last scene.
+static u32 decode_tiles(const u8 *src, u8 *was, u32 w, u32 h, u32 fmt, u32 *out, std::vector<u16> *rows = nullptr) {
     const u32 tile_bytes = 64 * fmt_bits[fmt & 15] / 8;
     const u32 tw = w / 8, th = h / 8;
     u32 done = 0;
     for (u32 ty = 0; ty < th; ty++) {
         for (u32 tx = 0; tx < tw; tx++) {
             const u8 *tile = src + (ty * tw + tx) * tile_bytes;
-            if (was && !memcmp(tile, was + (ty * tw + tx) * tile_bytes, tile_bytes)) continue;
+            if (was) {
+                u8 *const kept = was + (ty * tw + tx) * tile_bytes;
+                if (!memcmp(tile, kept, tile_bytes)) continue;
+                memcpy(kept, tile, tile_bytes);
+                tile = kept;
+            }
             done++;
             if (rows && (rows->empty() || rows->back() != ty)) rows->push_back((u16)ty);
             for (u32 y = 0; y < 8; y++) {
@@ -253,7 +259,9 @@ const TexEntry *texcache_get(u32 addr, u32 w, u32 h, u32 fmt, u32 levels) {
         if (!part) {
             for (auto &l : e.lv) total_bytes -= l.data.size() * 4;
             e.lv.resize(levels);
+            if (e.decodes) e.src.assign(p, p + e.size);  // (changed once: likely to change again)
         }
+        const u8 *const from = !part && e.src.size() == e.size ? e.src.data() : p;
         e.dirty_rows.clear();
         e.dirty_from = part && levels == 1 ? e.hash : 0;
         u32 off = 0;
@@ -266,14 +274,12 @@ const TexEntry *texcache_get(u32 addr, u32 w, u32 h, u32 fmt, u32 levels) {
                 total_bytes += im.data.size() * 4;
             }
             if (im.w >= 8 && im.h >= 8) {
-                tiles += decode_tiles(p + off, part ? e.src.data() + off : nullptr, im.w, im.h, fmt, im.data.data(),
+                tiles += decode_tiles(from + off, part ? e.src.data() + off : nullptr, im.w, im.h, fmt, im.data.data(),
                                       e.dirty_from ? &e.dirty_rows : nullptr);
                 all_tiles += (im.w / 8) * (im.h / 8);
             }
             off += texture_level_bytes(im.w, im.h, fmt);
         }
-        if (part) memcpy(e.src.data(), p, e.size);
-        else if (e.decodes) e.src.assign(p, p + e.size);  // (changed once: likely to change again)
         e.decodes++;
         e.hash = hv;
         g_tex_decode_ms += now_ms() - t0;

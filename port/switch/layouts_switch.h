@@ -16,6 +16,7 @@
 // A screen drawn more than once costs one more textured rectangle each: nothing that shows in the frame rate.
 #pragma once
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -140,7 +141,7 @@ inline bool same(const Layout &a, const Layout &b) {
 }
 
 constexpr int BUILT_IN = 8;
-constexpr int MAX_LAYOUTS = 24;  // the eight, twelve of the player's own, and the 16:9 patch's or a mod's (a bit each in the options' r3_layouts; a menu row each)
+constexpr int MAX_LAYOUTS = 24;  // the eight, twelve of the player's own, the 16:9 patch's or a mod's, Hybrid and Overlay (a bit each in the options' r3_layouts; a menu row each)
 constexpr int MAX_ITEMS = 8;
 
 // 1280x720: the top screen is 400x240, the bottom 320x240
@@ -160,7 +161,64 @@ inline std::vector<Layout> &table() {
     return t;
 }
 inline int count() { return (int)table().size(); }
-inline const Layout &at(int i) { return table()[(size_t)std::clamp(i, 0, count() - 1)]; }
+// The two screens changed over (a button combination, or a stick's click): every layout has a second form with each screen in the
+// other's place, as large as it fits there in its own proportions. at() gives the form that is on.
+inline std::atomic<bool> &swapped() {
+    static std::atomic<bool> s{false};
+    return s;
+}
+inline std::vector<Layout> &swapped_table() {
+    static std::vector<Layout> t;
+    return t;
+}
+inline const Layout &at(int i) {
+    const size_t k = (size_t)std::clamp(i, 0, count() - 1);
+    return swapped() && k < swapped_table().size() ? swapped_table()[k] : table()[k];
+}
+inline Item swap_item(const Item &it, bool alone) {
+    Item o = it;
+    o.screen = !it.screen, o.wide = false;
+    const bool turned = it.turn & 1;
+    const Rect in = alone ? Rect{0, 0, 1280, 720} : it.r;
+    int a = o.screen ? 4 : game_wide() ? 16 : 5, b = o.screen ? 3 : game_wide() ? 9 : 3;
+    if (turned) std::swap(a, b);
+    o.r.w = std::min(in.w, in.h * a / b), o.r.h = std::min(in.h, in.w * b / a);
+    o.r.x = in.x + (in.w - o.r.w) / 2, o.r.y = in.y + (in.h - o.r.h) / 2;
+    return o;
+}
+// The second forms, once every layout is read (load) or one changes (set_overlay). In place where it can be: the threads that draw
+// and take the touch read them meanwhile.
+inline void make_swapped() {
+    std::vector<Layout> &s = swapped_table();
+    const std::vector<Layout> &t = table();
+    if (s.size() != t.size()) s.resize(t.size());
+    for (size_t i = 0; i < t.size(); i++) {
+        if (s[i].name != t[i].name) s[i].name = t[i].name;
+        if (s[i].items.size() != t[i].items.size()) s[i].items = t[i].items;
+        for (size_t k = 0; k < t[i].items.size(); k++) s[i].items[k] = swap_item(t[i].items[k], t[i].items.size() == 1);
+    }
+}
+// Overlay, one of the two every game gets after its own: the top screen as large as it goes and the bottom one over a corner of it.
+// The size is the small screen's width in per cent of the picture's; the corners: 0 bottom right, 1 bottom left, 2 top left, 3 top right
+inline constexpr const char *k_overlay = "Overlay", *k_hybrid = "Hybrid";
+inline int &overlay_at() {  // its place in the table, -1 not there
+    static int i = -1;
+    return i;
+}
+struct Overlay {
+    int size = 28, opacity = 80, corner = 0;
+};
+inline Rect overlay_rect(const Overlay &o) {
+    const int w = 1280 * std::clamp(o.size, 15, 50) / 100, h = w * 3 / 4;
+    const bool left = o.corner == 1 || o.corner == 2, up = o.corner >= 2;
+    return {left ? 12 : 1280 - 12 - w, up ? 12 : 720 - 12 - h, w, h};
+}
+inline void set_overlay(const Overlay &o) {
+    if (overlay_at() < 0) return;
+    Item &it = table()[(size_t)overlay_at()].items[1];
+    it.r = overlay_rect(o), it.opacity = std::clamp(o.opacity, 10, 100);
+    make_swapped();
+}
 inline unsigned all_bits() { return count() >= 32 ? ~0u : (1u << count()) - 1; }
 
 // One layouts.txt's layouts, after those there are. Returns how many were added; a line it can't read is skipped and said in `problems`.
@@ -241,7 +299,20 @@ inline int load(const std::string &game_dir, const std::string &mod_dir = {}, st
                 t.erase(t.begin() + (long)i);
                 break;
             }
-    return (int)t.size() - BUILT_IN;
+    const int added = (int)t.size() - BUILT_IN;
+    // Hybrid and Overlay, after the rest: a game's options keep the layout as its place in the table, and the places taken stay so
+    const auto has = [&](const char *name) { return std::any_of(t.begin(), t.end(), [&](const Layout &l) { return l.name == name; }); };
+    const bool w = game_wide();
+    if (!has(k_hybrid) && (int)t.size() < MAX_LAYOUTS)
+        t.push_back({k_hybrid, {{0, w ? Rect{0, 112, 880, 495} : Rect{0, 96, 880, 528}}, {0, w ? Rect{880, 97, 400, 225} : Rect{880, 90, 400, 240}},
+                                {1, w ? Rect{880, 322, 400, 300} : Rect{880, 330, 400, 300}}}});
+    overlay_at() = -1;
+    if (!has(k_overlay) && (int)t.size() < MAX_LAYOUTS) {
+        overlay_at() = (int)t.size();
+        t.push_back({k_overlay, {{0, w ? Rect{0, 0, 1280, 720} : Rect{40, 0, 1200, 720}}, {1, overlay_rect({}), Overlay{}.opacity}}});
+    }
+    make_swapped();
+    return added;
 }
 
 }  // namespace layouts

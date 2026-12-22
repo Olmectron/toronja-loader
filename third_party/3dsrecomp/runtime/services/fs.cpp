@@ -874,6 +874,14 @@ static void romfs_read_delay(IPC &ipc, u32 len, u64 spent_ns) {
     if (on && spent_ns < on_a_3ds) romfs_waited_ns += on_a_3ds - spent_ns, sleep_current(on_a_3ds - spent_ns, *ipc.lk);
 }
 
+// Making or deleting a whole save takes a 3DS a moment, and the thread that asked waits meanwhile. Answered at once, a game that does it in
+// a thread of its own saw that thread end before the one that started it had gone on: it noted "under way" over the "done" and waited for
+// the end for ever, on its "creating the game data" screen (2026-12-20). The thread sleeps after the reply, as after a read.
+static void save_made_delay(IPC &ipc) {
+    static const bool on = !getenv("RECOMP_FS_DELAY") || atoi(getenv("RECOMP_FS_DELAY")) != 0;
+    if (on) sleep_current(50000000, *ipc.lk);
+}
+
 static std::string archive_dir(u32 id, const LowPath &p) {
     std::string root = save_data_root();
     switch (id) {
@@ -1207,6 +1215,28 @@ static void sync_mii_db(const std::string &dir) {
     LOG("[fs] Mii Maker's database: %u Mii%s from this console\n", placed, placed == 1 ? "" : "s");
 }
 
+// The Play Coins, for the menu: the count alone, the rest of the file (the steps, the day) as the games left it
+static std::string gamecoin_path() {
+    const std::string dir = g_save_base + "/shared/extdata/00000000f000000b";
+    if (!fsys::exists(dir)) create_gamecoin(dir);
+    return dir + "/gamecoin.dat";
+}
+int play_coins() {
+    u16 n = 0;
+    if (FILE *f = fopen(gamecoin_path().c_str(), "rb")) {
+        if (fseek(f, 4, SEEK_SET) || fread(&n, 2, 1, f) != 1) n = 0;
+        fclose(f);
+    }
+    return le16(n);
+}
+bool set_play_coins(int n) {
+    const u16 v = le16((u16)std::clamp(n, 0, 300));  // (a 3DS holds 300 at most)
+    FILE *f = fopen(gamecoin_path().c_str(), "r+b");
+    if (!f) return false;
+    const bool ok = !fseek(f, 4, SEEK_SET) && fwrite(&v, 2, 1, f) == 1;
+    return !fclose(f) && ok;
+}
+
 // A Mii handed out elsewhere (the player's: misc.cpp) has to name the same place as its copy in the database, so the database is
 // brought up to date here if the game hasn't opened it yet: in the folder a console has from the start, as open_archive makes it.
 int mii_maker_place(u32 n) {
@@ -1494,6 +1524,7 @@ struct FsUser : Service {
             LOG("[fs] formatted save data at %s\n", d.c_str());
             save_changed(d);
             ipc.ok();
+            save_made_delay(ipc);
             break;
         }
         case 0x0845: {  // GetFormatInfo(archive id, path type, size, desc, ptr)
@@ -1511,11 +1542,15 @@ struct FsUser : Service {
             break;
         }
         case 0x0851:    // CreateExtSaveData(info: media type, save id u64, unknown; directories, files, size limit u64, icon size, [icon])
-        case 0x0852: {  // DeleteExtSaveData(info)
+        case 0x0852:    // DeleteExtSaveData(info)
+        // The forms before system version 5, with the counts in the same places. Unanswered, a game of 2012 was told its extra data was made
+        // and asked to make it again at every start (2026-12-20).
+        case 0x0830:    // CreateExtSaveData(media type, save id u64, icon size, directories, files, [icon])
+        case 0x0835: {  // DeleteExtSaveData(media type, save id's low word)
             char b[64];
-            snprintf(b, sizeof b, "/extdata/%08x%08x", ipc[3], ipc[2]);
+            snprintf(b, sizeof b, "/extdata/%08x%08x", ipc.cmd() == 0x0835 ? 0 : ipc[3], ipc[2]);
             const std::string d = save_data_root() + b;
-            if (ipc.cmd() == 0x0852) {  // what a game does before it makes its extra data anew ("initialize")
+            if (ipc.cmd() == 0x0852 || ipc.cmd() == 0x0835) {  // what a game does before it makes its extra data anew ("initialize")
                 std::error_code ec;
                 SAVE_SETTLE(d, true);
                 fsys::remove_all(d, ec);
@@ -1528,6 +1563,7 @@ struct FsUser : Service {
             }
             save_changed(d);
             ipc.ok();
+            save_made_delay(ipc);
             break;
         }
         case 0x0812:  // GetFreeBytes
