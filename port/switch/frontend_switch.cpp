@@ -62,6 +62,7 @@ void shader_jit_close();  // shader_jit.h: the memory of the shaders made native
 #include "ui_switch.h"
 namespace xfer {
 void start();  // transfer_switch.cpp: the file server
+void stop();
 }
 namespace prof {
 void start();  // prof_switch.cpp: the sampling profiler
@@ -138,7 +139,7 @@ static struct {
     int texture_mb = 256;  // texture_mb: the texture pack's decoded pictures kept in memory
     bool mods = true;      // mods = 0|1: sdmc:/3ds-nx/mods/<title id>/romfs/ files over the game's (runtime/services/fs.cpp)
     bool shader_bar = true;  // shader_bar = 0|1: a bar at the bottom while shaders are made during the game (what a stutter then is)
-    int auto_res = 0;    // auto_res = 0|1|2: the resolution a step down where the GPU can't keep the game's pace: never, handheld, docked too
+    int dyn_res = 0;       // dynamic resolution (gl_backend.cpp's dyn_step): 0 off, 1 down to 75% of the one chosen, 2 down to 50%
     // Nothing here changes the console's clocks (the user, 2026-12-09: left to the tools that exist, sys-clk and the like; the menu had
     // an overclocking view for a day). They are read: for the menu's recommendation and for show_stats.
     bool show_res = false;    // General > Show resolution: what the game is drawn at, under the frame rate
@@ -199,7 +200,7 @@ static void read_config() {
         else if (k == "texture_mb") cfg.texture_mb = std::clamp(atoi(val), 32, 2048);
         else if (k == "mods") cfg.mods = atoi(val) != 0;
         else if (k == "shader_bar") cfg.shader_bar = atoi(val) != 0;
-        else if (k == "auto_res") cfg.auto_res = std::clamp(atoi(val), 0, 2);
+        else if (k == "dynamic_res") cfg.dyn_res = std::clamp(atoi(val), 0, 2);
         else if (k == "shader_wait") cfg.shader_wait = shader_wait_file = std::clamp(atoi(val), 0, 4);
         else if (k == "shader_wait_ms") cfg.shader_wait_ms = std::clamp(atoi(val), 1, 100);
         else if (k == "peek") {
@@ -213,7 +214,8 @@ static void read_config() {
 }
 namespace gpu {
 void gl_set_scale(u32 handheld, u32 docked);  // gl_backend.cpp
-void gl_set_auto_res(int mode);               // gl_backend.cpp: switch.txt's auto_res
+void gl_set_dynamic_res(int mode);            // gl_backend.cpp: 0 off, 1 down to 75% of the resolution chosen, 2 down to 50%
+u32 gl_dynamic_quarters();                   // gl_backend.cpp: what it is at now, in quarters of the 3DS's size; 0: at the one chosen
 bool gl_gpu_limited(u32 *pct, u32 *per100);   // gl_backend.cpp: the GPU is what holds the game under its pace now (measured)
 int gl_cpu_limited(u32 *busy, u32 *per100);   // gl_backend.cpp: 1 the game's own code is, 2 our GPU thread is (measured), 0 neither
 void gl_menu_open(bool open);                 // gl_backend.cpp: shaders waiting are made while it's open
@@ -259,7 +261,7 @@ static void raise_priority() { svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2C); }
 static std::atomic<u64> gpu_busy_ns{0};
 static std::atomic<u32> guest_samples{0}, guest_busy_samples{0};
 
-// The same two measures for gl_backend.cpp's windows (auto_scale_step, on the GPU thread: the CPU's verdict there): since the last
+// The same two measures for gl_backend.cpp's windows (pace_step, on the GPU thread: the CPU's verdict there): since the last
 // call, the GPU thread's time in command lists as % of the time passed, and the % of the hid thread's samples (234 a second) at
 // which a guest thread had the CPU. A window with under half a second of samples says 0 for the guest: too few to judge by.
 void switch_busy_window(u32 *render_pct, u32 *guest_pct) {
@@ -523,7 +525,7 @@ static const char *k_language_names[] = {"Japanese", "English", "French", "Germa
 // one's rows on the right, a few lines about the row. Every option is the game's own (launch_switch.cpp keeps them in
 // sdmc:/3ds-nx/launch/<game>.txt).
 enum MenuItem {
-    M_RES_HANDHELD, M_RES_DOCKED, M_FSR, M_LAYOUT, M_FPS, M_SHADER_BAR, M_LANGUAGE, M_SHARE, M_RESTORE,
+    M_RES_HANDHELD, M_RES_DOCKED, M_DYN_RES, M_FSR, M_LAYOUT, M_FPS, M_SHADER_BAR, M_LANGUAGE, M_SHARE, M_RESTORE,
     M_EFFECTS, M_VSHADERS, M_PRECISE, M_LOGFRAME, M_SHADER_WAIT,
     M_LOG_LEVEL,  // the log: normal, detailed, crashes only (rt.h's rt_log_set_level)
     M_SHOW_RES, M_SHOW_STATS,  // readings under the frame rate while the game plays: the resolution; the clocks and their load
@@ -562,7 +564,7 @@ static const char *search_note;               // what went wrong with the last o
 static std::vector<int> menu_items(int section) {
     switch (section) {
     case S_GENERAL: return {M_FPS, M_SHOW_RES, M_SHOW_STATS, M_LOADS, M_SHADER_BAR, M_LANGUAGE, M_COINS, M_RESTORE};
-    case S_GRAPHICS: return {M_RES_HANDHELD, M_RES_DOCKED, M_FSR, M_FPS60};
+    case S_GRAPHICS: return {M_RES_HANDHELD, M_RES_DOCKED, M_DYN_RES, M_FSR, M_FPS60};
     case S_SCREENS: {
         std::vector<int> v = {M_LAYOUT};
         if (layout_index == layouts::overlay_at()) v.insert(v.end(), {M_OVER_SIZE, M_OVER_OPACITY, M_OVER_CORNER});
@@ -732,6 +734,7 @@ static std::string menu_value(int item) {
     }
     case M_S_VALUE: return search_text.empty() ? "press A to type it" : search_text;
     case M_S_FIRST: case M_S_ANY: case M_S_EQUAL: case M_S_CHANGED: case M_S_SAME: case M_S_MORE: case M_S_LESS: case M_S_NEW: return "press A";
+    case M_DYN_RES: return std::string("< ") + launch::dyn_res_name(cfg.dyn_res) + " >";
     case M_FSR: return std::string("< ") + launch::fsr_name(cfg.fsr) + " >";
     case M_RESTORE: return restore_asked ? "press A again" : restored ? "done" : "press A";
     case M_L3: case M_R3: {
@@ -770,7 +773,7 @@ static std::string menu_value(int item) {
 }
 static std::string menu_label(int item) {
     static const char *const k[] = {
-        "Resolution (handheld)", "Resolution (docked)", "FSR 1 upscaling", "Screen layout", "Show FPS", "Shader compile bar", "Game language",
+        "Resolution (handheld)", "Resolution (docked)", "Dynamic resolution", "FSR 1 upscaling", "Screen layout", "Show FPS", "Shader compile bar", "Game language",
         "Share screens", "Restore default options", "GPU effects", "Vertex shaders", "Exact vertex depth", "Log one frame (bug report)",
         "Shader compile", "Log", "Show resolution", "Show clocks and load", "Local play", "Loads", "One eye (3D games)", "Second core",
         "Start screen shows", "New 3DS (C-stick)", "Frames in between", "Cheats", "Search the memory", "Kind of number", "Value",
@@ -812,6 +815,7 @@ static std::string menu_about(int item) {
     switch (item) {
     case M_RES_HANDHELD: return "How many times the 3DS's 400x240 the game is drawn at with the console in your hands.";
     case M_RES_DOCKED: return "How many times the 3DS's 400x240 the game is drawn at with the console in its dock.";
+    case M_DYN_RES: return launch::dyn_res_about(cfg.dyn_res);
     case M_FSR: return launch::fsr_about(cfg.fsr);
     case M_FPS60: return launch::fps60_about(cfg.fps60);
     case M_LAYOUT: return "Where the 3DS's two screens go on this one. The rows below choose the ones the right stick (R3) goes through.";
@@ -946,6 +950,7 @@ static std::vector<std::string> menu_advice() {
             opt("A clock tool: GPU handheld past 460 MHz,", "the official maximum: at your own risk", false);
         }
 #endif
+        if (!cfg.dyn_res && s > 1) opt("Dynamic resolution, in this menu", nullptr, false);
         if (s <= 1) a.push_back("  The resolution is already 1x.");
     } else if (cpu_lim == 1) {
         a.push_back("! The game's own code is the limit here:");
@@ -1167,7 +1172,10 @@ static void build_overlay() {
     if (cfg.show_res && !menu_shown) {
         char b[32];
         const int sc = appletGetOperationMode() == AppletOperationMode_Console ? cfg.res_docked : cfg.res_handheld;
-        snprintf(b, sizeof b, "%dx %dx%d", sc, 400 * sc, 240 * sc);
+        if (const u32 q = gpu::gl_dynamic_quarters())  // (the dynamic resolution's, under the one chosen)
+            snprintf(b, sizeof b, "%.2fx %ux%u (%dx)", q / 4.0, 100 * q, 60 * q, sc);
+        else
+            snprintf(b, sizeof b, "%dx %dx%d", sc, 400 * sc, 240 * sc);
         top_line(b, OV_TEXT);
     }
     if (cfg.show_stats && !menu_shown) {
@@ -1314,6 +1322,7 @@ static void save_game_options() {
     o.start_view = cfg.start_view;
     o.fps60 = cfg.fps60;
     o.fsr = cfg.fsr;
+    o.dyn_res = cfg.dyn_res;
     o.cheats = cfg.cheats;
     o.language = g_settings.language, o.language_known = true;
     o.save_slot = kernel::g_save_slot;
@@ -1342,6 +1351,7 @@ static void restore_defaults() {
     cfg.new_3ds = d.new_3ds != 0;
     cfg.fps60 = d.fps60, gpu::gl_fps60_set(cfg.fps60);
     cfg.fsr = d.fsr, gpu::gl_set_fsr(cfg.fsr);
+    cfg.dyn_res = d.dyn_res, gpu::gl_set_dynamic_res(cfg.dyn_res);
     r3_layouts = d.r3_layouts;
     precise_choice = d.precise_choice;
     cfg.shader_wait = shader_wait_file, gpu::gl_set_shader_wait(cfg.shader_wait, cfg.shader_wait_ms);
@@ -1506,6 +1516,7 @@ static bool menu_input(u64 down, bool toggle, int tx, int ty) {
         case M_SHOW_STATS: cfg.show_stats = !cfg.show_stats; break;
         case M_FPS: cfg.show_fps = !cfg.show_fps; break;
         case M_FPS60: cfg.fps60 = launch::fps60_step(cfg.fps60, step), gpu::gl_fps60_set(cfg.fps60); break;
+        case M_DYN_RES: cfg.dyn_res = (cfg.dyn_res + step + 3) % 3, gpu::gl_set_dynamic_res(cfg.dyn_res); break;
         case M_FSR: cfg.fsr = launch::fsr_step(cfg.fsr, step), gpu::gl_set_fsr(cfg.fsr); break;
         case M_CHEATS: cfg.cheats = !cfg.cheats, cheats::set_enabled(cfg.cheats); break;
         case M_SEARCH: search_view = true, search_note = nullptr, menu_sel = 0; break;
@@ -1657,6 +1668,10 @@ static bool overlay_tick() {  // true: the overlay's picture changed
             if (!cfg.shader_bar || (!waiting && g_frame >= last_change + 60)) bar_shown = false, base_made = made, overlay_dirty = true;
             else if (changed && g_frame >= last_drawn + 15) last_drawn = g_frame, overlay_dirty = true;
         }
+    }
+    if (cfg.show_res) {  // (the dynamic resolution's changes are the renderer's, which doesn't ask for the overlay again)
+        static u32 last;
+        if (const u32 q = gpu::gl_dynamic_quarters(); q != last) last = q, overlay_dirty = true;
     }
     if (!overlay_dirty.exchange(false)) return false;
     build_overlay();
@@ -2704,6 +2719,7 @@ static bool back_to_menu() {
     prof::stop();  // (it pauses the threads it samples)
     share::stop();
     localplay::stop();
+    xfer::stop();  // (its poll of the network is a request to the system: end_threads can't end it there)
     gpu::texpack_stop();
     kernel::let_go_for_exit();
     bool ok = leave::end_threads(3000, why);
@@ -3036,6 +3052,11 @@ extern "C" int ds_play(const char *path);  // port/ds/switch/main.cpp, the whole
 #endif
 
 int main(int argc, char **argv) {
+#ifdef RECOMP_EMULATOR
+    // (yuzu may refuse the GPU's service when it is opened again after the list of games, and libnx then waits for its memory for good: one
+    // reference is kept from the start)
+    nvInitialize();
+#endif
     g_argv = argv;
 #ifdef RECOMP_UNIVERSAL
     boot_stage("Toronja Loader, built " __DATE__ " " __TIME__, true);
@@ -3168,6 +3189,7 @@ int main(int argc, char **argv) {
         o.res_handheld = cfg.res_handheld, o.res_docked = cfg.res_docked, o.layout = cfg.layout, o.soft = !cfg.gl;
         o.precise = precise_position, o.gpu_effects = cfg.gpu_effects, o.gpu_vs = cfg.gpu_vs, o.shader_bar = cfg.shader_bar;
         o.second_core_game = second_core_game;
+        o.dyn_res = cfg.dyn_res;
         const launch::Result r = launch::run(game_name(), dir.c_str(), o, argc, argv);
         boot_stage(r == launch::Result::Start ? "launch screen: start" : r == launch::Result::Leave ? "launch screen: the other renderer" : "launch screen: left");
         if (r == launch::Result::Quit) {
@@ -3195,6 +3217,7 @@ int main(int argc, char **argv) {
         cfg.start_view = o.start_view;
         cfg.fps60 = o.fps60;
         cfg.fsr = o.fsr;
+        cfg.dyn_res = o.dyn_res;
         cfg.cheats = o.cheats;
         cfg.new_3ds = new_3ds_started = o.new_3ds != 0;
         kernel::set_new_3ds(cfg.new_3ds);  // (before the game asks)
@@ -3241,7 +3264,7 @@ int main(int argc, char **argv) {
     if (cfg.profile) profiling = true, prof::start();
     g_fatal_hook = show_fatal;
     gpu::gl_set_scale(cfg.res_handheld, cfg.res_docked);
-    gpu::gl_set_auto_res(cfg.auto_res);
+    gpu::gl_set_dynamic_res(cfg.dyn_res);
     measured_load();
     gpu::gl_set_effects(cfg.gpu_effects);
     gpu::gl_set_shader_wait(cfg.shader_wait, cfg.shader_wait_ms);

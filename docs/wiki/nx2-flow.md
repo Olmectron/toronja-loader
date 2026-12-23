@@ -30,7 +30,7 @@ A game chosen in Toronja Loader's own list goes back to that list the same way (
 ## The options
 
 Every setting of Toronja Loader's start screen, and those of its menu's Advanced page, are in the game's settings in nx2-flow: resolution in handheld and docked, layout,
-renderer, FSR, made frames, language, save slot, cheats, loading speed and the rest.
+renderer, dynamic resolution, FSR, made frames, language, save slot, cheats, loading speed and the rest.
 
 - **Program's own**: what Toronja Loader has saved for the game.
 - Anything else goes over it **every time** the game is started from nx2-flow, and isn't saved in Toronja Loader: back to "Program's own", and the game has

@@ -63,6 +63,7 @@ struct Options {
     // 4: a 30 fps game's drops filled, up to 30 and no more. 5: 30 pictures a second whatever the game makes, as many in between as it takes.
     int fps60;
     int fsr;      // the screens enlarged by FSR 1 (gl_backend.cpp's gl_set_fsr): 0 off, 1 on, 2 on and sharper, 3 the lighter one
+    int dyn_res;  // dynamic resolution (gl_backend.cpp's dyn_step): 0 off, 1 down to 75% of the resolution chosen, 2 down to 50%
     bool cheats;  // the cheats the player turned on are done (cheats.cpp); false: none is, and each keeps its choice
 };
 // The start_view of a game that never chose: the builder's choice for this game (build_switch.py --start-view; frontend_switch.cpp
@@ -139,6 +140,14 @@ inline const char *fsr_about(int mode) {
                "GPU time at each frame: if the game slows down, choose Light or a resolution a step lower.";
     default: return "The screens are enlarged as they are. The other choices keep their edges clean with AMD's FidelityFX Super Resolution 1.";
     }
+}
+// The dynamic resolution's choices (Options::dyn_res) as both menus show them
+inline const char *dyn_res_name(int mode) { return mode == 1 ? "Down to 75%" : mode == 2 ? "Down to 50%" : "Off"; }
+inline const char *dyn_res_about(int mode) {
+    return mode ? "The resolution above is kept while the GPU can. Where it can't, only the top screen's 3D scene is drawn at less, in small steps "
+                  "down to this much of it, and it goes back up by itself. Not used together with frames in between."
+                : "Always the resolution above, even where the GPU can't keep up. The other choices lower the top screen's 3D scene there, a little "
+                  "at a time, so that the game keeps its speed.";
 }
 // the options of a game that never changed one: what "Restore default options" sets
 Options defaults();

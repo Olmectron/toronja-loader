@@ -1331,8 +1331,14 @@ struct FsUser : Service {
                 fs->gamedata = true;
                 fs->fd = open_part("update_romfs.bin", fs->base, fs->size);
                 fs->part = fs->update_romfs = true;
-                VLOG("[fs] SelfNCCH update RomFS -> %s\n", fs->fd >= 0 ? "ok" : "missing");
-                if (fs->fd < 0) return ERR_NOT_FOUND;
+                VLOG("[fs] SelfNCCH update RomFS -> %s\n", fs->fd >= 0 ? "ok" : "missing: the game's own");
+                // Without an update, the game's own RomFS: a game that always opens its update's (a fighting game of 2014) ends on any error
+                if (fs->fd < 0) {
+                    fs->romfs = true;
+                    fs->gamedata = fs->part = fs->update_romfs = false;
+                    fs->base = 0;
+                    fs->size = romfs_size + romfs_shift;
+                }
             } else if (p.data.size() >= 4 && p.word(0) != 0) {
                 LOG("[fs] SelfNCCH open of non-RomFS section %u\n", p.word(0));
                 return ERR_NOT_FOUND;

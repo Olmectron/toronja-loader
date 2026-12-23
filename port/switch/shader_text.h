@@ -3,9 +3,130 @@
 // on the console: a shader is found by the hash of its text among the ones the PC compiled (dkgl.cpp, tools/switch/dk_shaders.py), so a
 // change of one character here is another shader.
 #pragma once
+#include <algorithm>
 #include <string>
 
 namespace shader_text {
+// The same fragment shader in fewer instructions (a lit one with six combiners: 193 before, some 140 now), for the consoles whose GPU is
+// what holds a game back: shadergen writes for GX2, where these forms cost little. What they work out is the same up to a float's last
+// digits:
+//  - a vector made of length 1 with one inverse square root, instead of two square roots, a division and a comparison
+//  - a light's table read without clamping a place that can't be out of it (the product of two vectors of length 1)
+//  - the combiners' limits as the clamp to 0..1 that comes free with an operation: nothing there is under 0 but a subtraction
+//  - a light with a direction and no distance arrives with length 1 (gl_backend.cpp, where it fills the lights)
+// By its text, so that a text the card kept from an older build is brought up to date too (gl_backend.cpp's lean_step). A text already
+// changed comes out as it was.
+inline void swap_all(std::string &s, const std::string &from, const std::string &to, size_t at = 0) {
+    for (size_t p = at; (p = s.find(from, p)) != std::string::npos; p += to.size()) s.replace(p, from.size(), to);
+}
+inline std::string unit_scale(const std::string &v) {  // (the 1e-20: a vector of no length stays one)
+    return "inversesqrt(" + v + ".x * " + v + ".x + 1e-20 + " + v + ".y * " + v + ".y + " + v + ".z * " + v + ".z)";
+}
+// Depth first (dkgl.cpp): the fragment shader of a draw with an alpha test that only leaves its depth: the state's own text without its
+// colour (the compiler drops what only the colour needed). The test is a hair stricter than the colour's, so a pixel this one keeps is one
+// the colour's keeps too, however each was compiled. "": not such a text
+inline std::string alpha_only_fs(std::string s) {
+    const std::string test = "B = uDepth.z; if (!(A >= B", end = "    FragColor = outc;\n";
+    const size_t t = s.find(test), e = s.find(end), d = s.find("discard");
+    if (t == s.npos || e == s.npos || e < t || s.find("discard", d + 1) != s.npos || s.find("gl_FragDepth") != s.npos) return "";
+    const size_t at = t + test.size();
+    s.replace(e, end.size(), "    FragColor = vec4(0.0);\n");
+    if (!s.compare(at, 7, " + 1.0)")) s.replace(at, 6, " + 1.002");
+    else if (s[at] == ')') s.insert(at, " + 0.002");
+    else return "";
+    return s;
+}
+
+inline std::string lean_fs(std::string s) {
+    size_t main_at = s.find("void main() {");
+    if (main_at == std::string::npos) return s;
+    // the light tables
+    const size_t lut = s.find("float lutv(int s, float r, bool absm, bool two) {");
+    if (lut != std::string::npos && lut < main_at) {
+        const std::string last = "return e.x + e.y * delta; }\n";
+        const size_t end = s.find(last, lut);
+        if (end == std::string::npos) return s;
+        s.replace(lut, end + last.size() - lut,
+                  "float lutx(int s, int i, float d) {\n"
+                  "    vec4 t = texelFetch(uLut, ivec2(i, s), 0);\n"
+                  "    return t.r * 0.99609375 + t.g * 0.00389105 + d * (t.b * 1.9921875 + (t.a * 0.0077821 - 1.0)); }\n"
+                  "float lutp(int s, float x) { float f = floor(x); return lutx(s, int(f), x - f); }\n"
+                  "float lutn(int s, float x) { float f = floor(x); return lutx(s, int(f) & 255, x - f); }\n");
+        const bool bumped = s.find("sn = p;") != std::string::npos;  // (a normal from a texture may be longer than 1)
+        for (size_t p = s.find("lutv("); p != std::string::npos; p = s.find("lutv(", p)) {
+            const size_t e = s.find(')', p);
+            std::string a[4];
+            int n = 0;
+            for (size_t q = p + 5; q < e && n < 4; q++) {
+                if (s[q] == ',') n++;
+                else if (s[q] != ' ') a[n] += s[q];
+            }
+            const bool in = !bumped && (a[1] == "lin0" || a[1] == "lin1" || a[1] == "lin2" || a[1] == "lin3");
+            std::string x;
+            if (a[2] == "true") {
+                x = a[3] == "true" ? "abs(" + a[1] + ")" : "max(" + a[1] + ", 0.0)";
+                x = in ? x + " * 255.998" : "min(" + x + " * 256.0, 255.998)";
+            } else {
+                x = in ? a[1] + " * 127.999" : "clamp(" + a[1] + " * 128.0, -128.0, 127.999)";
+            }
+            s.replace(p, e + 1 - p, (a[2] == "true" ? "lutp(" : "lutn(") + a[0] + ", " + x + ")");
+        }
+        main_at = s.find("void main() {");
+    }
+    // vectors of length 1
+    swap_all(s, "{ float d = length(ln); ln = d > 0.0 ? ln * (1.0 / d) : vec3(0.0, 0.0, 1.0); }", "ln *= " + unit_scale("ln") + ";", main_at);
+    swap_all(s, "{ float d = length(lt); lt = d > 0.0 ? lt * (1.0 / d) : vec3(1.0, 0.0, 0.0); }", "lt *= " + unit_scale("lt") + ";", main_at);
+    swap_all(s, "float vl = length(view); vec3 nv = vl > 0.0 ? view * (1.0 / vl) : view;", "vec3 nv = view * " + unit_scale("view") + ";", main_at);
+    swap_all(s, "float hl = length(hv); vec3 nh = hl > 0.0 ? hv * (1.0 / hl) : hv;", "vec3 nh = hv * " + unit_scale("hv") + ";", main_at);
+    const std::string len = "      float len = length(lv); if (len > 0.0) lv = lv * (1.0 / len);\n";
+    for (size_t p = s.find(len, main_at); p != std::string::npos; p = s.find(len, p)) {
+        const size_t next = s.find("{ // light ", p), dist = s.find(".att.x * len", p);
+        const bool by_distance = dist != std::string::npos && (next == std::string::npos || dist < next);
+        const bool direction = p >= 6 && s.compare(p - 6, 6, ".xyz;\n") == 0;  // (a light with a place: "+ view;")
+        std::string to;
+        if (by_distance) to = "      float len = length(lv); lv *= " + unit_scale("lv") + ";\n";
+        else if (!direction) to = "      lv *= " + unit_scale("lv") + ";\n";
+        s.replace(p, len.size(), to);
+        p += to.size();
+    }
+    swap_all(s, "dp = (dp > 0.0 ? dp : 0.0);", "dp = max(dp, 0.0);", main_at);
+    // the combiners
+    const size_t stages = s.find("vec4 outc = uTevInit[0]", main_at);
+    if (stages == std::string::npos) return s;
+    swap_all(s, "cs0 * cs2 + cs1 * (1.0 - cs2)", "(cs0 - cs1) * cs2 + cs1", stages);
+    swap_all(s, "as0 * as2 + as1 * (1.0 - as2)", "(as0 - as1) * as2 + as1", stages);
+    auto limit = [](std::string &l, const std::string &open, const std::string &open_to, const std::string &close) {
+        for (size_t q = l.find(open); q != std::string::npos; q = l.find(open, q + 1)) {
+            const size_t c = l.find(close, q);
+            if (c == std::string::npos) return;
+            l.replace(c, close.size(), ", 0.0, 1.0)");
+            l.replace(q, open.size(), open_to);
+        }
+    };
+    for (size_t p = stages; p < s.size();) {
+        const size_t e = std::min(s.find('\n', p), s.size());
+        std::string l = s.substr(p, e - p);
+        limit(l, "min(", "clamp(", ", vec3(1.0))");
+        limit(l, "min(", "clamp(", ", 1.0)");
+        limit(l, "= max(", "= clamp(", ", vec3(0.0))");
+        limit(l, "= max(", "= clamp(", ", 0.0)");
+        s.replace(p, e - p, l);
+        p += l.size() + 1;
+    }
+    // the alpha test, against a whole number: the rounding is in the comparison
+    const std::string test = "float A = floor(outc.a * 255.0 + 0.5), B = uDepth.z; if (!(";
+    const size_t t = s.find(test, stages);
+    if (t == std::string::npos) return s;
+    static const char *const k[4][2] = {{"A >= B", "A >= B"}, {"A > B", "A >= B + 1.0"}, {"A < B", "A < B"}, {"A <= B", "A < B + 1.0"}};
+    for (const auto &o : k) {
+        const std::string from = std::string(o[0]) + "))";
+        if (s.compare(t + test.size(), from.size(), from)) continue;
+        s.replace(t, test.size() + from.size(), "float A = outc.a * 255.0 + 0.5, B = uDepth.z; if (!(" + std::string(o[1]) + "))");
+        break;
+    }
+    return s;
+}
+
 // the GLSL shadergen writes for GX2, as GL wants it
 inline std::string for_gl(std::string s, bool fragment, bool gl45) {
     if (!gl45) {
@@ -16,6 +137,7 @@ inline std::string for_gl(std::string s, bool fragment, bool gl45) {
         const std::string from = "layout(binding = 0, std140) uniform Uni";
         const size_t u = s.find(from);
         if (u != std::string::npos) s.replace(u, from.size(), "layout(binding = 1, std140) uniform Uni");
+        if (s.find("uCsrc") == std::string::npos) s = lean_fs(std::move(s));  // (not the uber shader: its forms are chosen as it runs)
     }
     return s;
 }

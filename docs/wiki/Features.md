@@ -65,6 +65,8 @@ How each is laid out, and which wins: [Mods, textures, cheats and layouts](Mods.
   OpenGL. Chosen on the screen before the game.
 - **Resolution** 1x to 5x the 3DS's, one for handheld and one for docked. Without a choice: 2x and 3x on a Switch,
   3x and 4x on a Switch 2.
+- **Dynamic resolution** (off by default): the resolution chosen is kept while the GPU can, and only the top screen's 3D scene
+  goes down in small steps where it can't, to 75% or 50% of it at the least.
 - **Screen layouts:** ten every game has, and your own. Two of them are **Hybrid** (the top screen large, and both small beside it)
   and **Overlay** (the bottom screen small over a corner of the top one: its size, opacity and corner are in the menu, **Screens**).
   **R3** goes to the next one, and its name shows in a corner.
@@ -123,7 +125,7 @@ servers for the 3DS are closed.
 
 ## Menus
 
-- **The screen before the game:** save slot, language, renderer, resolution, layout, FSR, frames in between, cheats,
+- **The screen before the game:** save slot, language, renderer, resolution (and dynamic resolution), layout, FSR, frames in between, cheats,
   what to show while playing (frame rate, resolution, clocks and load). It can be turned off; holding **B** while a game
   starts shows it again.
 - **The menu in the game** (+ and −): the same and more, each kept for the game, with **Restore default options**. It

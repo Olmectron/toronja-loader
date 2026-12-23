@@ -1033,7 +1033,7 @@ def export_shaders(link, tid, out_file, log=print):
                 parts = line.split()
                 if len(parts) == 3:
                     try:
-                        names.add((int(parts[2], 16), 0 if parts[0] == 'f' else 1))
+                        names.add((int(parts[2], 16), 0 if parts[0][0] in 'fF' else 1))
                     except ValueError:
                         pass
             for key, blob in read_pack(f'{work}/p.bin', f'{work}/p.idx').items():

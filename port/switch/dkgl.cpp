@@ -43,6 +43,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "rt.h"
@@ -187,6 +188,7 @@ std::vector<DkMemBlock> cmd_extra;  // (a list that outgrew its slice: freed onc
 u64 submit_serial = 1;              // of the list being written
 u32 draws_in_list;
 
+int hw_compress = 3;  // (dkgl.txt: compress, bits) images the GPU keeps compressed: 1 the depths, 2 the colour targets
 int sync_pool = 0, sync_shader = 0, sync_tex = 0;  // (dkgl.txt, tests) the GPU waited for before a new image pool, a shader's load, a large image
 int sk_lo = -1, sk_hi = -1;  // (dkgl.txt, a test) the draws, by their number since the start, left out
 u64 n_applied;
@@ -213,9 +215,34 @@ void cmd_more(void *, DkCmdBuf c, size_t min_size) {
     dkCmdBufAddMemory(c, b, 0, size);
 }
 
+// The GPU's own time, for the log: each list says when it began, when it was done, and how many pixels the shaders have worked out so far.
+struct ListTimes {
+    struct {
+        volatile u64 value, at;
+    } began, done, pixels;
+};
+DkMemBlock times_mem;
+int list_times = 3;  // (dkgl.txt: times, bits) 1 the lists' times, 2 the pixels shaded
+u64 times_last, times_pixels, gpu_ns, gpu_pixels;  // (the end of the last list read; the sums since the last line in the log)
+u64 gpu_recent;  // (the sum since depth_first_step last looked)
+u64 gpu_total;   // (since the start: dkgl_gpu_time)
+DkGpuAddr times_of(u32 slice, size_t what) { return dkMemBlockGetGpuAddr(times_mem) + slice * sizeof(ListTimes) + what; }
+void times_read(u32 slice) {  // (a list the GPU is done with)
+    ListTimes &t = ((ListTimes *)dkMemBlockGetCpuAddr(times_mem))[slice];
+    const u64 began = t.began.at, done = t.done.at, pixels = t.pixels.value, from = std::max(began, times_last);
+    if (done > from && times_last) {
+        const u64 ns = dkTimestampToNs(done - from);
+        gpu_ns += ns, gpu_recent += ns, gpu_total += ns, gpu_pixels += pixels - std::min<u64>(pixels, times_pixels);
+    }
+    times_last = std::max(times_last, done), times_pixels = pixels;
+}
+
 void begin_list() {
     slice_now = (slice_now + 1) % CMD_SLICES;
-    if (slice_used[slice_now]) dkFenceWait(&slice_fence[slice_now], -1);
+    if (slice_used[slice_now]) {
+        dkFenceWait(&slice_fence[slice_now], -1);
+        times_read(slice_now);
+    }
     dkCmdBufClear(cmd);
     dkCmdBufAddMemory(cmd, cmd_mem, slice_now * CMD_SLICE, CMD_SLICE);
     // The GPU's shader cache holds shader code and the uniform buffers' data both (DkInvalidateFlags_Shader): what it kept of memory
@@ -223,13 +250,16 @@ void begin_list() {
     // forgotten at each list's start. Never done before: the console froze with shaders loaded mid-game (2026-12-01).
     dkCmdBufBarrier(cmd, (bsync & 4) || (l2 & 1) ? DkBarrier_Full : DkBarrier_None,
                     DkInvalidateFlags_Shader | (l2 & 3 ? DkInvalidateFlags_L2Cache | DkInvalidateFlags_Descriptors | DkInvalidateFlags_Image : 0));
+    if (list_times & 1) dkCmdBufReportCounter(cmd, DkCounter_Timestamp, times_of(slice_now, offsetof(ListTimes, began)));
     draws_in_list = 0;
 }
 
 void release_after_idle();  // below
+void play_kept();           // below
 
 // the list so far goes to the GPU; wait: until it has done all of it
 void submit(bool wait) {
+    play_kept();
     EV("submit%s: list %llu, slice %u, %u draws\n", wait ? " and wait" : "", (unsigned long long)submit_serial, slice_now, draws_in_list);
     if (g_frame >= (u64)ev_from && g_frame < (u64)ev_to) {  // (a diagnosis) which of the lists before are done
         char st[CMD_SLICES + 1] = {};
@@ -237,6 +267,8 @@ void submit(bool wait) {
             st[i] = !slice_used[i] || i == slice_now ? '-' : dkFenceWait(&slice_fence[i], 0) == DkResult_Success ? 'D' : '.';
         EV("fences by slice: %s\n", st);
     }
+    if (list_times & 2) dkCmdBufReportCounter(cmd, DkCounter_FragmentShaderInvocations, times_of(slice_now, offsetof(ListTimes, pixels)));
+    if (list_times & 1) dkCmdBufReportCounter(cmd, DkCounter_Timestamp, times_of(slice_now, offsetof(ListTimes, done)));
     dkCmdBufSignalFence(cmd, &slice_fence[slice_now], false);
     slice_used[slice_now] = true;
     dkQueueSubmitCommands(queue, dkCmdBufFinishList(cmd));
@@ -270,6 +302,7 @@ void trace_check_at(int line) {
 struct Pool {
     DkMemBlock block;
     u32 size;
+    bool packed;  // for the images the GPU keeps compressed (tex_storage), which no other kind follows in the same memory
     std::vector<std::pair<u32, u32>> free;  // (offset, size), by offset
 };
 std::vector<Pool> pools;
@@ -279,11 +312,12 @@ struct Alloc {
 };
 constexpr u32 POOL_SIZE = 32u << 20;
 
-Alloc image_alloc(u32 size, u32 align) {
+Alloc image_alloc(u32 size, u32 align, bool packed) {
     size = align_up(size, 0x1000);
     align = std::max<u32>(align, 0x1000);
     for (int pass = 0; pass < 2; pass++) {
         for (size_t p = 0; p < pools.size(); p++) {
+            if (pools[p].packed != packed) continue;
             auto &fr = pools[p].free;
             for (size_t i = 0; i < fr.size(); i++) {
                 const u32 start = align_up(fr[i].first, align), end = fr[i].first + fr[i].second;
@@ -300,6 +334,7 @@ Alloc image_alloc(u32 size, u32 align) {
         np.size = std::max(POOL_SIZE, align_up(size, 0x1000));
         np.block = make_block(np.size, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "an image pool");
         if (!np.block) break;
+        np.packed = packed;
         np.free.push_back({0, np.size});
         pools.push_back(std::move(np));
     }
@@ -532,6 +567,60 @@ struct State {
     u32 const_off = 0;
 } gs;
 bool image_written;  // an image changed by other than a draw to the bound targets: the texture cache has to be told (apply)
+
+// ---------------------------------------------------------------- depth first
+// A 3DS game draws its scene as it comes: the ground, then what stands on it. At several times the resolution each hidden pixel still has
+// its lights and combiners worked out: 1.9 screens of them for one shown, in a game seen from above (counted, 2026-12-22). So, while the GPU
+// is what holds a game back, an opaque draw leaves only its depth when it comes (no colour, and no fragment shader, or one of its alpha
+// test alone) and is kept; the kept ones are drawn before anything else touches the GPU (play_kept), each pixel only where that draw's
+// depth is the one that stayed. The result is the same: among opaque draws that test and write their depth only the nearest shows, and of
+// two at one depth the first with "less", the last with "less or equal": the kept ones are gone through backwards or forwards for that.
+// gl_backend.cpp says of each draw whether it is one (dkgl_next_draw: what its fragment shader does isn't known here).
+int depth_first = 1;  // (dkgl.txt: depth_first) 0 never, 1 while the GPU is busy more than half of the time, 2 always, 3 every other second
+bool depth_first_now;
+struct Sent {  // what apply() last gave the GPU, for a kept draw to give again
+    const ShaderEnt *vs = nullptr, *fs = nullptr, *bound = nullptr;  // (bound: the fragment shader that stands, a depth draw's own)
+    DkViewport vp;
+    DkScissor sc;
+    DkRasterizerState raster;
+    u32 mask = 0;
+    DkBufExtents ubo[4];
+    DkResHandle tex[12];
+    DkVtxAttribState as[16];
+    DkVtxBufferState bs[16];
+    DkBufExtents ex[16];
+} sent;
+struct KeptDraw {
+    Sent s;
+    DkPrimitive prim;
+    DkIdxFormat format;
+    DkGpuAddr indices;
+    u32 count, first;
+};
+std::vector<KeptDraw> kept;
+GLuint kept_fbo;
+GLenum kept_func;
+bool kept_mask[4];
+int next_kind;              // the next draw, as dkgl_next_draw said: 0 any, 1 opaque, 2 opaque with an alpha test
+const ShaderEnt *next_fs;   // (2) its shader for the depth
+bool depth_alone;           // the draw being applied leaves its depth alone
+const ShaderEnt *depth_fs;  // with this fragment shader (null: none runs, the least a pixel can cost)
+u64 n_kept, n_kept_runs;    // for the log
+
+// Is the draw about to come one to keep? What was kept before it is drawn first if it isn't, or doesn't go with it.
+void keep_or_play() {
+    const int kind = std::exchange(next_kind, 0);
+    depth_fs = nullptr;
+    depth_alone = kind && depth_first_now && !gs.discard && gs.depth_test && gs.depth_mask && !gs.stencil_test && !gs.blend &&
+                      (!gs.logic || gs.logic_op == GL_COPY) && (gs.mask[0] || gs.mask[1] || gs.mask[2] || gs.mask[3]) &&
+                      (gs.depth_func == GL_LESS || gs.depth_func == GL_LEQUAL || gs.depth_func == GL_GREATER || gs.depth_func == GL_GEQUAL);
+    if (depth_alone && kind == 2) depth_fs = next_fs;
+    if (!depth_alone || kept.size() >= 512 ||
+        (!kept.empty() && (gs.draw_fbo != kept_fbo || gs.depth_func != kept_func || memcmp(kept_mask, gs.mask, sizeof kept_mask))))
+        play_kept();
+    if (depth_alone && kept.empty()) kept_fbo = gs.draw_fbo, kept_func = gs.depth_func, memcpy(kept_mask, gs.mask, sizeof kept_mask);
+}
+void keep(DkPrimitive prim, DkIdxFormat format, DkGpuAddr indices, u32 count, u32 first) { kept.push_back({sent, prim, format, indices, count, first}); }
 void ring_wrapped() { gs.const_dirty = true, gs.dirty |= D_VERTEX | D_UBO; }  // (the constant attributes' block is in the scratch ring)
 
 Tex *fbo_color(GLuint fbo) {
@@ -555,12 +644,13 @@ DkImageView view_of(const Tex &t, u32 level = 0, bool stencil = false) {
 
 void tex_release(Tex &t) {
     if (!t.has_img) return;
+    play_kept();
     dead.push_back({submit_serial, t.mem, {t.desc, t.desc_stencil}});
     t.has_img = false;
     t.desc = t.desc_stencil = 0;
 }
 
-void tex_storage(Tex &t, bool ds, u32 w, u32 h, u32 levels) {
+void tex_storage(Tex &t, bool ds, u32 w, u32 h, u32 levels, bool target = false) {
     EV("tex_storage %ux%u levels %u%s (had an image: %d)\n", w, h, levels, ds ? " depth" : "", (int)t.has_img);
     tex_release(t);
     if (!w || !h) return;
@@ -569,11 +659,15 @@ void tex_storage(Tex &t, bool ds, u32 w, u32 h, u32 levels) {
     // (a depth image only meets the 3D engine; a colour one with mip levels is a game's texture, never a target)
     lm.flags = ds ? DkImageFlags_UsageRender : DkImageFlags_Usage2DEngine | (levels == 1 ? DkImageFlags_UsageRender : 0);
     lm.format = ds ? DkImageFormat_Z24S8 : DkImageFormat_RGBA8_Unorm;
+    // Kept compressed by the GPU itself, which reads and writes less memory for it: the depths and the colour targets a game draws to
+    // (gl_backend.cpp makes those, and only those, with glTexImage2D). Not a game's textures, which a copy writes plain anyway.
+    const bool packed = w * h >= 128 * 128 && (ds ? hw_compress & 1 : target && (hw_compress & 2));
+    if (packed) lm.flags |= DkImageFlags_HwCompression;
     lm.dimensions[0] = w, lm.dimensions[1] = h;
     lm.mipLevels = levels;
     DkImageLayout layout;
     dkImageLayoutInitialize(&layout, &lm);
-    t.mem = image_alloc((u32)dkImageLayoutGetSize(&layout), dkImageLayoutGetAlignment(&layout));
+    t.mem = image_alloc((u32)dkImageLayoutGetSize(&layout), dkImageLayoutGetAlignment(&layout), packed);
     if (t.mem.pool < 0) {
         n_storage_failed++;
         return;
@@ -1552,6 +1646,7 @@ bool apply_targets() {
             s = {(u32)x0, (u32)y0, (u32)(x1 - x0), (u32)(y1 - y0)};
         }
         dkCmdBufSetScissors(cmd, 0, &s, 1);
+        sent.sc = s;
     }
     gs.dirty &= ~(D_RT | D_SCISSOR);
     return true;
@@ -1599,6 +1694,11 @@ bool apply() {
         n_skipped++;
         return false;
     }
+    const ShaderEnt *const bound = depth_alone ? depth_fs : fs;
+    static bool depth_was;  // (the last draw left its depth alone: no colour written)
+    if (bound != sent.bound || vs != sent.vs) gs.dirty |= D_SHADERS;
+    if (depth_was != depth_alone) depth_was = depth_alone, gs.dirty |= D_MASK;
+    sent.vs = vs, sent.fs = fs, sent.bound = bound;
     bar(1);
     if (image_written || desc_written) {
         dkCmdBufBarrier(cmd, (image_written && (bsync & 8)) || (desc_written && (bsync & 1)) ? DkBarrier_Full : image_written ? DkBarrier_Fragments : DkBarrier_None,
@@ -1611,6 +1711,7 @@ bool apply() {
     if (d & D_VIEWPORT) {
         const DkViewport v{(float)gs.vp[0], (float)gs.vp[1], (float)gs.vp[2], (float)gs.vp[3], 0.0f, 1.0f};
         dkCmdBufSetViewports(cmd, 0, &v, 1);
+        sent.vp = v;
     }
     if (d & D_RASTER) {
         DkRasterizerState r;
@@ -1619,6 +1720,7 @@ bool apply() {
         r.frontFace = ((gs.front == GL_CCW) != (flip_winding != 0)) ? DkFrontFace_CCW : DkFrontFace_CW;
         r.depthClampEnable = depth_clamp != 0;
         dkCmdBufBindRasterizerState(cmd, &r);
+        sent.raster = r;
     }
     if (d & D_COLOR) {
         DkColorState c;
@@ -1635,8 +1737,8 @@ bool apply() {
     if (d & D_MASK) {
         DkColorWriteState w;
         dkColorWriteStateDefaults(&w);
-        dkColorWriteStateSetMask(&w, 0, (gs.mask[0] ? DkColorMask_R : 0) | (gs.mask[1] ? DkColorMask_G : 0) | (gs.mask[2] ? DkColorMask_B : 0) |
-                                            (gs.mask[3] ? DkColorMask_A : 0));
+        sent.mask = (gs.mask[0] ? DkColorMask_R : 0) | (gs.mask[1] ? DkColorMask_G : 0) | (gs.mask[2] ? DkColorMask_B : 0) | (gs.mask[3] ? DkColorMask_A : 0);
+        dkColorWriteStateSetMask(&w, 0, depth_alone ? 0 : sent.mask);
         dkCmdBufBindColorWriteState(cmd, &w);
     }
     if (d & D_BLEND) {
@@ -1666,13 +1768,13 @@ bool apply() {
     }
     bar(2);
     if (d & D_SHADERS) {
-        const DkShader *sh[2] = {&vs->sh, &fs->sh};
-        dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, sh, 2);
+        const DkShader *sh[2] = {&vs->sh, bound ? &bound->sh : nullptr};
+        dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, sh, bound ? 2 : 1);
     }
     bar(3);
     if (d & D_UBO)
         for (u32 i = 0; i < 4; i++)
-            if (gs.ubo[i].size) {
+            if (sent.ubo[i] = {gs.ubo[i].addr, gs.ubo[i].size}; gs.ubo[i].size) {
                 dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, i, gs.ubo[i].addr, gs.ubo[i].size);
                 dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, i, gs.ubo[i].addr, gs.ubo[i].size);
             }
@@ -1694,6 +1796,7 @@ bool apply() {
             desc_written = false;
         }
         dkCmdBufBindTextures(cmd, DkStage_Fragment, 0, h, 12);
+        memcpy(sent.tex, h, sizeof h);
     }
     bar(5);
     if (d & D_VERTEX) {
@@ -1734,16 +1837,90 @@ bool apply() {
         dkCmdBufBindVtxAttribState(cmd, as, 16);
         dkCmdBufBindVtxBufferState(cmd, bs, 16);
         dkCmdBufBindVtxBuffers(cmd, 0, ex, 16);
+        memcpy(sent.as, as, sizeof as), memcpy(sent.bs, bs, sizeof bs), memcpy(sent.ex, ex, sizeof ex);
     }
     bar(6);
     gs.dirty = 0;
     return true;
 }
 
+// The kept draws, whole: each where its depth is the one that stayed. The targets are still theirs: whatever would change them, or write to
+// something they read, comes here first. The state is GL's again at its next draw (all of it sent anew, but the targets and the scissor:
+// this may run while apply() is between those and the rest).
+void play_kept() {
+    if (kept.empty()) return;
+    EV("%zu kept draws\n", kept.size());
+    DkColorState c;
+    dkColorStateDefaults(&c);
+    dkCmdBufBindColorState(cmd, &c);
+    DkDepthStencilState z;
+    dkDepthStencilStateDefaults(&z);
+    z.depthTestEnable = true, z.depthWriteEnable = false, z.depthCompareOp = DkCompareOp_Equal, z.stencilTestEnable = false;
+    dkCmdBufBindDepthStencilState(cmd, &z);
+    DkColorWriteState w;
+    dkColorWriteStateDefaults(&w);
+    dkColorWriteStateSetMask(&w, 0, kept[0].s.mask);
+    dkCmdBufBindColorWriteState(cmd, &w);
+    const bool backwards = kept_func == GL_LESS || kept_func == GL_GREATER;
+    const Sent *l = nullptr;
+    for (size_t n = 0; n < kept.size(); n++) {
+        const KeptDraw &k = kept[backwards ? kept.size() - 1 - n : n];
+        const Sent &s = k.s;
+        if (!l || memcmp(&l->vp, &s.vp, sizeof s.vp)) dkCmdBufSetViewports(cmd, 0, &s.vp, 1);
+        if (!l || memcmp(&l->sc, &s.sc, sizeof s.sc)) dkCmdBufSetScissors(cmd, 0, &s.sc, 1);
+        if (!l || memcmp(&l->raster, &s.raster, sizeof s.raster)) dkCmdBufBindRasterizerState(cmd, &s.raster);
+        if (!l || l->vs != s.vs || l->fs != s.fs) {
+            const DkShader *sh[2] = {&s.vs->sh, &s.fs->sh};
+            dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, sh, 2);
+        }
+        for (u32 i = 0; i < 4; i++)
+            if (s.ubo[i].size && (!l || l->ubo[i].addr != s.ubo[i].addr || l->ubo[i].size != s.ubo[i].size)) {
+                dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, i, s.ubo[i].addr, s.ubo[i].size);
+                dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, i, s.ubo[i].addr, s.ubo[i].size);
+            }
+        if (!l || memcmp(l->tex, s.tex, sizeof s.tex)) dkCmdBufBindTextures(cmd, DkStage_Fragment, 0, s.tex, 12);
+        if (!l || memcmp(l->as, s.as, sizeof s.as)) dkCmdBufBindVtxAttribState(cmd, s.as, 16);
+        if (!l || memcmp(l->bs, s.bs, sizeof s.bs)) dkCmdBufBindVtxBufferState(cmd, s.bs, 16);
+        if (!l || memcmp(l->ex, s.ex, sizeof s.ex)) dkCmdBufBindVtxBuffers(cmd, 0, s.ex, 16);
+        dkCmdBufBindIdxBuffer(cmd, k.format, k.indices);
+        dkCmdBufDrawIndexed(cmd, k.prim, k.count, 1, k.first, 0, 0);
+        l = &s;
+    }
+    n_kept += kept.size(), n_kept_runs++;
+    draws_in_list += (u32)kept.size();
+    kept.clear();
+    dkCmdBufSetScissors(cmd, 0, &sent.sc, 1);
+    gs.dirty |= D_ALL & ~(D_RT | D_SCISSOR);
+}
+
+// (at each swap) whether draws are kept from now on. The GPU's time says: over half of the time that went by, for half a second, and it's
+// what a game waits for, or soon will; under a fifth, and there is nothing to win.
+void depth_first_step() {
+    static u64 since;
+    static u32 swaps;
+    if (depth_first != 1) {
+        depth_first_now = depth_first == 2 || (depth_first == 3 && g_frame / 60 % 2);
+        return;
+    }
+    if (++swaps < 30) return;
+    swaps = 0;
+    const u64 now = armTicksToNs(armGetSystemTick()), went = now - since, busy = std::exchange(gpu_recent, 0);
+    since = now;
+    if (went > 5000000000ull) return;  // (the first time, or nothing drawn for a while)
+    const bool was = depth_first_now;
+    if (busy * 2 > went) depth_first_now = true;
+    else if (busy * 5 < went) depth_first_now = false;
+    static u32 told;
+    if (was != depth_first_now && told++ < 40)
+        LOG("[dk] the GPU was busy %llu%% of the time: opaque draws %s\n", (unsigned long long)(busy * 100 / went),
+            depth_first_now ? "leave their depth first" : "as they come");
+}
+
 // ---------------------------------------------------------------- this file's own passes
 // a full-target triangle with the fixed vertex shader, the state set here (GL's goes to the GPU again at its next draw)
 struct Pass {
     void begin(const Tex *color, const Tex *depth, u32 w, u32 h) {
+        play_kept();
         dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
         n_barriers++;
         image_written = desc_written = false;
@@ -1839,11 +2016,11 @@ void fill_depth_rect(Tex &dst, const ZRect &d, Tex &src, const ZRect &s) {
 // A depth and stencil image filled from another, at any size, or from a colour image holding the same as bytes (stencil, then the
 // depth's three: what glReadPixels of GL_UNSIGNED_INT_24_8 has a pixel's bytes be, last to first). The depth in one pass, the stencil
 // cleared and then set a bit a pass.
-void fill_depth_stencil(Tex &dst, Tex &src, bool src_is_bytes) {
+void fill_depth_stencil(Tex &dst, Tex &src, bool src_is_bytes, float sx = 0, float sy = 0) {  // (sx, sy: source pixels for one; 0: all of it)
     EV("fill_depth_stencil %ux%u from %ux%u (%s)\n", dst.w, dst.h, src.w, src.h, src_is_bytes ? "bytes" : "an image");
     Pass p;
     p.begin(nullptr, &dst, dst.w, dst.h);
-    const float sx = (float)src.w / dst.w, sy = (float)src.h / dst.h;
+    if (sx == 0) sx = (float)src.w / dst.w, sy = (float)src.h / dst.h;
     if (p.shaders(shader_text::zdepth_fs)) {
         zblit_block(sx, sy, src_is_bytes ? 1 : 0, 0);
         p.texture(src, false);
@@ -1895,6 +2072,7 @@ Tex &scratch_color(u32 w, u32 h) {
 }
 
 void upload_color(Tex &t, u32 level, u32 x, u32 y, u32 w, u32 h, const void *data) {
+    play_kept();
     EV("upload %ux%u at %u,%u level %u of %ux%u (%u levels), desc %d\n", w, h, x, y, level, t.w, t.h, t.levels, t.desc);
     // More than half the upload ring: in strips of rows. A texture pack's 4096x4096 picture (game Z3's letters, 64 MB) went into
     // the 24 MB ring in one piece: 40 MB written past its end, the letters' rows swapped for others in the dialogs, and a crash (2026-12-07)
@@ -1981,6 +2159,7 @@ void clear_depth_stencil(bool do_depth, float depth, bool do_stencil, int stenci
 }
 void APIENTRY dk_Clear(GLbitfield mask) {
     EV("glClear %x\n", (unsigned)mask);
+    play_kept();
     if (!apply_targets()) return;
     trace_op("glClear %x of framebuffer %u (scissor %d: %d %d %d %d)", (unsigned)mask, gs.draw_fbo, (int)gs.scissor, gs.sc[0], gs.sc[1], gs.sc[2], gs.sc[3]);
     if ((mask & GL_COLOR_BUFFER_BIT) && fbo_color(gs.draw_fbo) && color_mask_bits()) dkCmdBufClearColor(cmd, 0, color_mask_bits(), gs.clear);
@@ -1989,12 +2168,14 @@ void APIENTRY dk_Clear(GLbitfield mask) {
     trace_check();
 }
 void APIENTRY dk_ClearBufferfv(GLenum buffer, GLint, const GLfloat *v) {
+    play_kept();
     if (buffer != GL_COLOR || !apply_targets() || !fbo_color(gs.draw_fbo) || !color_mask_bits()) return;
     trace_op("glClearBufferfv of framebuffer %u", gs.draw_fbo);
     dkCmdBufClearColor(cmd, 0, color_mask_bits(), v);
     trace_check();
 }
 void APIENTRY dk_ClearBufferfi(GLenum, GLint, GLfloat depth, GLint stencil) {
+    play_kept();
     if (!apply_targets() || !fbo_depth(gs.draw_fbo)) return;
     trace_op("glClearBufferfi of framebuffer %u", gs.draw_fbo);
     clear_depth_stencil(true, depth, true, stencil);
@@ -2075,13 +2256,14 @@ void APIENTRY dk_TexSubImage2D(GLenum, GLint level, GLint x, GLint y, GLsizei w,
 void APIENTRY dk_TexImage2D(GLenum, GLint level, GLint internal, GLsizei w, GLsizei h, GLint, GLenum format, GLenum type, const void *data) {
     Tex *t = texs.get(gs.tex[gs.unit]);
     if (!t || level) return;
-    tex_storage(*t, internal == GL_DEPTH24_STENCIL8, w, h, 1);
+    tex_storage(*t, internal == GL_DEPTH24_STENCIL8, w, h, 1, true);
     if (data) dk_TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, format, type, data);
 }
 void APIENTRY dk_CopyImageSubData(GLuint src, GLenum, GLint, GLint sx, GLint sy, GLint, GLuint dst, GLenum, GLint, GLint dx, GLint dy, GLint, GLsizei w,
                                   GLsizei h, GLsizei) {
     Tex *s = texs.get(src), *d = texs.get(dst);
     if (!s || !d || !s->has_img || !d->has_img || s->ds || d->ds) return;
+    play_kept();
     const DkImageView sv = view_of(*s), dv = view_of(*d);
     const DkImageRect sr{(u32)sx, (u32)sy, 0, (u32)w, (u32)h, 1}, dr{(u32)dx, (u32)dy, 0, (u32)w, (u32)h, 1};
     dkCmdBufBarrier(cmd, DkBarrier_Fragments, 0);
@@ -2150,6 +2332,7 @@ void APIENTRY dk_FramebufferTexture2D(GLenum target, GLenum attachment, GLenum, 
     if (!f) return;
     GLuint &slot = attachment == GL_COLOR_ATTACHMENT0 ? f->color : f->depth;
     if (slot != tex) {
+        play_kept();
         slot = tex;
         if (id == gs.draw_fbo) gs.dirty |= D_RT;
     }
@@ -2157,6 +2340,7 @@ void APIENTRY dk_FramebufferTexture2D(GLenum target, GLenum attachment, GLenum, 
 GLenum APIENTRY dk_CheckFramebufferStatus(GLenum) { return GL_FRAMEBUFFER_COMPLETE; }
 
 void APIENTRY dk_BlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GLint dy0, GLint dx1, GLint dy1, GLbitfield mask, GLenum filter) {
+    play_kept();
     EV("glBlitFramebuffer %d,%d-%d,%d to %d,%d-%d,%d mask %x\n", sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, (unsigned)mask);
     if (mask & GL_COLOR_BUFFER_BIT) {
         Tex *s = fbo_color(gs.read_fbo), *d = fbo_color(gs.draw_fbo);
@@ -2175,7 +2359,7 @@ void APIENTRY dk_BlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLi
             trace_check();
         }
     }
-    if (mask & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) {  // (with the stencil: whole images, as gl_backend.cpp blits them)
+    if (mask & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) {  // (with the stencil: rectangles from both images' first pixel, as gl_backend.cpp blits them)
         Tex *s = fbo_depth(gs.read_fbo), *d = fbo_depth(gs.draw_fbo);
         if (s && d && s->has_img && d->has_img && s != d && !(mask & GL_STENCIL_BUFFER_BIT)) {
             trace_op("a depth blit, %ux%u to %ux%u", s->w, s->h, d->w, d->h);
@@ -2183,13 +2367,14 @@ void APIENTRY dk_BlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLi
             trace_check();
         } else if (s && d && s->has_img && d->has_img && s != d) {
             trace_op("a depth and stencil blit, %ux%u to %ux%u (ten draws)", s->w, s->h, d->w, d->h);
-            fill_depth_stencil(*d, *s, false);
+            fill_depth_stencil(*d, *s, false, (float)(sx1 - sx0) / (dx1 - dx0), (float)(sy1 - sy0) / (dy1 - dy0));
             trace_check();
         }
     }
 }
 
 void APIENTRY dk_ReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum, void *out) {
+    play_kept();
     EV("glReadPixels %dx%d\n", (int)w, (int)h);
     if (w <= 0 || h <= 0) return;
     if ((u32)w * h * 4 > READBACK_SIZE) {
@@ -2535,8 +2720,10 @@ void trace_draw(const char *kind, GLsizei count, DkGpuAddr index_addr, GLint bas
            gs.samp[0], gs.samp[1], gs.samp[2]);
 }
 void APIENTRY dk_DrawArrays(GLenum mode, GLint first, GLsizei count) {
-    if (count <= 0 || !apply()) return;
-    trace_draw("a draw", count, 0, first);
+    if (count <= 0) {
+        next_kind = 0;
+        return;
+    }
     // Drawn with indices all the same, the indices 0, 1, 2...: deko3d's indexed draw sets the base vertex itself each time, its draw
     // without indices takes whatever the last draw left there. game K's draws without indices (its 2D, its particles) were the ones
     // that came out wrong, at random, after its models' indexed ones (console, 2026-11-23 and 24).
@@ -2550,9 +2737,15 @@ void APIENTRY dk_DrawArrays(GLenum mode, GLint first, GLsizei count) {
             for (u32 i = 0; i < 65536; i++) v[i] = (u16)i;
         }
     }
-    if (seq && first >= 0 && (u32)first + (u32)count <= 65536) {
+    const bool indexed = seq && first >= 0 && (u32)first + (u32)count <= 65536;
+    if (!indexed) next_kind = 0;
+    keep_or_play();
+    if (!apply()) return;
+    trace_draw("a draw", count, 0, first);
+    if (indexed) {
         dkCmdBufBindIdxBuffer(cmd, DkIdxFormat_Uint16, dkMemBlockGetGpuAddr(seq));
         draw_blended([&] { dkCmdBufDrawIndexed(cmd, prim_of(mode), count, 1, first, 0, 0); });
+        if (depth_alone) keep(prim_of(mode), DkIdxFormat_Uint16, dkMemBlockGetGpuAddr(seq), (u32)count, (u32)first);
     } else
         draw_blended([&] { dkCmdBufDraw(cmd, prim_of(mode), count, 1, first, 0); });
     n_draws++, draws_in_list++;
@@ -2564,7 +2757,11 @@ void APIENTRY dk_DrawArrays(GLenum mode, GLint first, GLsizei count) {
 // (minus their first vertex), so game K's 2D and particles, drawn without indices after its models, had letters and quads missing
 // or flat, different ones each frame; a screen with no models before them was whole (console, 2026-11-23).
 void APIENTRY dk_DrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const void *indices, GLint base) {
-    if (count <= 0) return;
+    if (count <= 0) {
+        next_kind = 0;
+        return;
+    }
+    keep_or_play();
     if (base != base_shift) base_shift = base, gs.dirty |= D_VERTEX;
     const bool ok = apply();
     if (base_shift) base_shift = 0, gs.dirty |= D_VERTEX;  // (the next draw's arrays start where they start)
@@ -2573,19 +2770,40 @@ void APIENTRY dk_DrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type,
     Vao *v = vaos.get(gs.vao);
     Buffer *b = v ? buffers.get(v->ibo) : nullptr;
     if (!b || !b->cpu) return;
-    dkCmdBufBindIdxBuffer(cmd, type == GL_UNSIGNED_BYTE ? DkIdxFormat_Uint8 : type == GL_UNSIGNED_SHORT ? DkIdxFormat_Uint16 : DkIdxFormat_Uint32,
-                          b->gpu + (uintptr_t)indices);
+    const DkIdxFormat format = type == GL_UNSIGNED_BYTE ? DkIdxFormat_Uint8 : type == GL_UNSIGNED_SHORT ? DkIdxFormat_Uint16 : DkIdxFormat_Uint32;
+    dkCmdBufBindIdxBuffer(cmd, format, b->gpu + (uintptr_t)indices);
     trace_draw(type == GL_UNSIGNED_BYTE ? "an indexed draw (8-bit)" : type == GL_UNSIGNED_SHORT ? "an indexed draw (16-bit)" : "an indexed draw (32-bit)",
                count, b->gpu + (uintptr_t)indices, base);
     EV("draw %llu indexed %d (type %x), fbo %u, pipeline %u program %u, tex %u %u %u\n", (unsigned long long)n_draws, (int)count, (unsigned)type, gs.draw_fbo, gs.pipeline, gs.program,
        gs.tex[0], gs.tex[1], gs.tex[2]);
     draw_blended([&] { dkCmdBufDrawIndexed(cmd, prim_of(mode), count, 1, 0, base, 0); });
+    if (depth_alone) keep(prim_of(mode), format, b->gpu + (uintptr_t)indices, (u32)count, 0);
     n_draws++, draws_in_list++;
     trace_check();
 }
 void APIENTRY dk_DrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices) { dk_DrawElementsBaseVertex(mode, count, type, indices, 0); }
 
 }  // namespace
+// (gl_backend.cpp) the next draw is opaque and its fragment shader leaves its depth alone; kind 2: it has an alpha test, and depth_program
+// is what does that test and nothing else
+extern "C" void dkgl_next_draw(int kind, unsigned depth_program) {
+    next_kind = kind, next_fs = nullptr;
+    if (kind != 2) return;
+    if (Program *p = programs.get(depth_program)) next_fs = p->st[1];
+    if (!next_fs) next_kind = 0;
+}
+extern "C" int dkgl_depth_first(void) { return depth_first_now; }
+extern "C" int dkgl_dyn_test = 0;  // (dkgl.txt: dyn_test) gl_backend.cpp's dyn_step
+// ns the GPU has worked since the start, the lists it is done with by now (begin_list reads each only when its turn comes round)
+extern "C" unsigned long long dkgl_gpu_time(void) {
+    for (u32 i = 1; i < CMD_SLICES; i++) {  // the oldest first
+        const u32 s = (slice_now + i) % CMD_SLICES;
+        if (!slice_used[s]) continue;
+        if (dkFenceWait(&slice_fence[s], 0) != DkResult_Success) break;
+        times_read(s);
+    }
+    return gpu_total;
+}
 extern "C" void dkgl_wait(void) {
     if (draws_in_list) submit(true);
 }
@@ -2649,6 +2867,7 @@ extern "C" int dkgl_compile_wait(unsigned long long hash, int vertex, unsigned u
 namespace {
 // ---- fences
 GLsync APIENTRY dk_FenceSync(GLenum, GLbitfield) {
+    play_kept();
     Sync *s = new Sync();
     memset(&s->fence, 0, sizeof s->fence);
     dkCmdBufSignalFence(cmd, &s->fence, false);
@@ -2709,6 +2928,10 @@ void read_knobs() {
             else if (!strcmp(key, "compile_prio")) cj_prio = v;
             else if (!strcmp(key, "ev_from")) ev_from = v;
             else if (!strcmp(key, "sync_pool")) sync_pool = v;
+            else if (!strcmp(key, "compress")) hw_compress = v;
+            else if (!strcmp(key, "times")) list_times = v;
+            else if (!strcmp(key, "depth_first")) depth_first = v;
+            else if (!strcmp(key, "dyn_test")) ::dkgl_dyn_test = v;
             else if (!strcmp(key, "sync_lo")) sync_lo = v;
             else if (!strcmp(key, "bsync")) bsync = v;
             else if (!strcmp(key, "sk_lo")) sk_lo = v;
@@ -2756,6 +2979,7 @@ bool dk_start() {
     cm.cbAddMem = cmd_more;
     cmd = dkCmdBufCreate(&cm);
     cmd_mem = make_block(CMD_SLICES * CMD_SLICE, CMD_FLAGS, "command memory");
+    times_mem = make_block(DK_MEMBLOCK_ALIGNMENT, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached, "the lists' times");
     desc_mem = make_block(MAX_IMAGE_DESC * sizeof(DkImageDescriptor) + MAX_SAMPLER_DESC * sizeof(DkSamplerDescriptor),
                           DkMemBlockFlags_CpuUncached | (l2 & 4 ? DkMemBlockFlags_GpuUncached : DkMemBlockFlags_GpuCached), "descriptors");
     readback_mem = make_block(READBACK_SIZE, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, "read-backs");
@@ -2840,6 +3064,8 @@ void dk_close() {
 }
 
 void dk_swap() {
+    play_kept();
+    depth_first_step();
     Tex *win = texs.get(window_tex);
     const int slot = dkQueueAcquireImage(queue, swapchain);
     DkImageView dv;
@@ -2874,6 +3100,11 @@ void dk_swap() {
             "compiled yet; %zu image pools; %llu blend states with an alpha destination factor of their own (deko3d uses the colour's)\n",
             (unsigned long long)n_draws, (unsigned long long)n_skipped, (unsigned long long)n_submits, (unsigned long long)n_waits,
             (unsigned long long)n_barriers, shaders_loaded, shaders_missing, pools.size(), (unsigned long long)(n_alpha_dst - std::min(n_alpha_dst, n_alpha_split)));
+        if (gpu_ns)  // (an emulator may leave the counters at 0)
+            LOG("[dk] the GPU worked %.2f ms a frame, %.2f million pixels shaded%s\n", (double)gpu_ns / 600e6, (double)gpu_pixels / 600e6,
+                hw_compress == 3 ? "" : hw_compress ? " (some images compressed)" : " (no image compressed)");
+        if (n_kept) LOG("[dk] depth first: %.1f draws a frame, in %.1f runs\n", (double)n_kept / 600, (double)n_kept_runs / 600);
+        gpu_ns = gpu_pixels = n_kept = n_kept_runs = 0;
         if (cj_compiled || cj_bad) {
             size_t waiting;
             {

@@ -93,7 +93,7 @@ bool reply_ok(int fd) {
 
 // "/a/b" -> "sdmc:/a/b"; empty if not allowed
 std::string card_path(const std::string &p) {
-    if (p.empty() || p[0] != '/' || p.find("..") != std::string::npos || p.find('\\') != std::string::npos || p.find(':') != std::string::npos)
+    if (p.empty() || p[0] != '/' || (p + "/").find("/../") != std::string::npos || p.find('\\') != std::string::npos || p.find(':') != std::string::npos)
         return {};
     std::string out = "sdmc:" + p;
     while (out.size() > 6 && out.back() == '/') out.pop_back();

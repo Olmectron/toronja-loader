@@ -100,7 +100,8 @@ shader_wait = 0        # qué hace un dibujo cuyo shader aún no está hecho (ta
                        #   3 como 2, y donde no sirve el general usa el de un estado parecido ya listo (colores aproximados);
                        #   4 espera el suyo hasta shader_wait_ms por cuadro y luego hace lo de 3
 shader_wait_ms = 4     # para shader_wait = 4: de 1 a 100 ms por cuadro
-auto_res = 0           # 1: baja la resolución un paso sola (nunca menos de 2x) cuando la GPU no alcanza, en portátil; 2: también en dock
+dynamic_res = 0        # resolución dinámica (también en el menú, por juego): donde la GPU no alcanza, la escena de la pantalla de arriba se
+                       #   dibuja a menos de la elegida, por pasos de 0.25x, hasta el 75 % (1) o el 50 % (2), y vuelve a subir sola
 ```
 
 Cuando la GPU o la CPU es lo que tiene al juego por debajo de su ritmo (medido en los últimos segundos antes de abrir el
@@ -149,7 +150,7 @@ un dispositivo propio que se cierra antes de que arranque el renderer del juego)
 hace con OpenGL (`banner_gl.cpp`: un contexto EGL propio sobre Zink, con los mismos shaders de `banner_dk_text.h` y los
 vértices y materiales de `banner_gpu.h`). En un build sin deko3d, o si
 la GPU rechaza algo, se dibuja por software (unos 45 cuadros por segundo en un Switch 1). Un arranque que termina durante los
-primeros 30 cuadros deja `sdmc:/3ds-nx/launch/start-screen-gpu.trying`, y mientras exista se usa el dibujo por software.
+primeros 30 cuadros deja `sdmc:/3ds-nx/launch/start-screen-gpu.trying`; a la segunda vez seguida con la misma compilación se usa el dibujo por software.
 
 En el menú: arriba/abajo elige, izquierda/derecha o A cambia, B regresa o cierra; + y − juntos también lo cierran. El juego no
 recibe botones mientras está abierto. Todas las opciones son de cada juego (`sdmc:/3ds-nx/launch/<juego>.txt`); "Restore

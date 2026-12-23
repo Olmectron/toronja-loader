@@ -1235,7 +1235,7 @@ def build_universal(jobs):
             objs = one_nro_objects(objs, jobs)
         objs.append(ds_part(jobs))
     step_done('runtime compiled')
-    make_nro(name, link(name, objs), 'Toronja Loader', ROOT + '/tools/direct/icon.jpg', '0.3.0')
+    make_nro(name, link(name, objs), 'Toronja Loader', ROOT + '/tools/direct/icon.jpg', '0.3.1')
     step_done('linked, the NRO made')
 
 

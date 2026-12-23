@@ -189,7 +189,7 @@ void make_uber_shaders();
 void async_start();
 void shader_wait_started();   // below: the method in the log, and its counts from here
 u32 init_scale();             // below: the internal resolution, for handheld or docked play
-extern int auto_res_mode;     // below: the automatic step down of it
+extern int dyn_mode;          // below: the dynamic resolution
 bool ensure_gl() {
     if (gl_ready) return true;
     if (gl_failed) return false;
@@ -203,9 +203,7 @@ bool ensure_gl() {
     LOG("[gl] the GPU thread has the context\n");
     const u32 s0 = init_scale();
     LOG("[gl] internal resolution %ux (%s)\n", s0, appletGetOperationMode() == AppletOperationMode_Console ? "docked" : "handheld");
-    LOG("[gl] automatic resolution step: %s\n", switch_vsync() && auto_res_mode ? "off, as vsync = 1 makes the swap wait for the display" :
-        auto_res_mode == 2 ? "on, handheld and docked (auto_res = 2)" : auto_res_mode ? "on in handheld (auto_res = 1; a step down, not under 2x, "
-        "where the GPU can't keep the game's pace)" : "off (auto_res = 0)");
+    LOG("[gl] dynamic resolution: %s\n", dyn_mode ? "on" : "off");
     precompile_from_card();
     make_uber_shaders();
     async_start();
@@ -567,6 +565,8 @@ extern int dkgl_unroll_loops;
 extern int dkgl_test, dkgl_single_blend, dkgl_cpu_floats;
 extern int dkgl_compile_inline;  // (dkgl.cpp) 1: a shader the card doesn't have is compiled on this thread, there and then
 extern int dkgl_compile_here;    // (dkgl.cpp) 0: the console compiles nothing (its compiler differs from the PC's, or compile = 0)
+void dkgl_next_draw(int kind, unsigned depth_program);  // (dkgl.cpp: depth first)
+int dkgl_depth_first(void);
 int dkgl_shader_pending(unsigned long long hash, int vertex);  // (dkgl.cpp) 1: with the compile thread, 2: compiled and not loaded yet
 int dkgl_compile_wait(unsigned long long hash, int vertex, unsigned us);  // (dkgl.cpp) its turn next, waited for: 1 compiled
 extern unsigned dkgl_compiled_gen;  // (dkgl.cpp) grows when the console has compiled a shader
@@ -580,6 +580,12 @@ std::unordered_map<u64, u64> dk_names[2];  // vertex, fragment
 // position (dk_vertex_text.h's dk_precise, a game's render.txt)
 int dk_vshape() { return dk_precise == 2 ? 7 : dk_precise ? 5 : 6; }  // (7: dk_precise 2)
 std::unordered_set<u64> dk_loop_keys;      // vertex programs the start doesn't make (dk_names_read)
+// the form of fragment states' GLSL, in the list as "F<form> key name". 1: shader_text::lean_fs's. The "f" lines of older builds name the
+// longer ones, which draw the same: a start uses them, and each one the game draws with is made again meanwhile, one at a time (lean_step)
+constexpr int DK_FSHAPE = 1;
+std::unordered_map<u64, u64> dk_long_names;  // those
+std::unordered_set<u64> lean_wanted;         // of the ones in use, those no draw has asked for yet
+std::deque<u64> lean_q;
 void dk_names_read() {
     const std::string list = read_text(cache_dir + "/dkmap.txt");
     for (size_t at = 0; at < list.size();) {
@@ -596,25 +602,34 @@ void dk_names_read() {
             if (sscanf(line.c_str(), "V%d %llx %llx", &shape, &key, &name) == 3 && shape == dk_vshape()) dk_names[0][key] = name;
             continue;
         }
-        if (sscanf(line.c_str(), "%c %llx %llx", &kind, &key, &name) != 3 || kind == 'v') continue;
-        dk_names[1][key] = name;
+        if (line[0] == 'F') {
+            if (sscanf(line.c_str(), "F%d %llx %llx", &shape, &key, &name) == 3 && shape == DK_FSHAPE) dk_names[1][key] = name;
+            continue;
+        }
+        if (sscanf(line.c_str(), "%c %llx %llx", &kind, &key, &name) == 3 && kind == 'f') dk_long_names[key] = name;
     }
 }
 // a stage the card's dkmap.txt names: asked for by that name (the pack has its bytes), its text never read from the card
 bool made_by_dk_name(char kind, u64 key) {
-    const auto it = dk_names[kind == 'v' ? 0 : 1].find(key);
-    if (it == dk_names[kind == 'v' ? 0 : 1].end()) return false;
-    char name[32];
-    snprintf(name, sizeof name, "#dksh %016llx", (unsigned long long)it->second);
-    const char *np = name;
-    const GLuint prog = glCreateShaderProgramv(kind == 'v' ? GL_VERTEX_SHADER : GL_FRAGMENT_SHADER, 1, &np);
-    GLint ok = 0;
-    if (prog) glGetProgramiv(prog, GL_LINK_STATUS, &ok);
-    if (!ok) {
-        if (prog) glDeleteProgram(prog);
-        return false;
-    }
-    (kind == 'v' ? vs_progs : fs_progs)[key] = prog;
+    auto made = [&](const std::unordered_map<u64, u64> &names) {
+        const auto it = names.find(key);
+        if (it == names.end()) return false;
+        char name[32];
+        snprintf(name, sizeof name, "#dksh %016llx", (unsigned long long)it->second);
+        const char *np = name;
+        const GLuint prog = glCreateShaderProgramv(kind == 'v' ? GL_VERTEX_SHADER : GL_FRAGMENT_SHADER, 1, &np);
+        GLint ok = 0;
+        if (prog) glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+        if (!ok) {
+            if (prog) glDeleteProgram(prog);
+            return false;
+        }
+        (kind == 'v' ? vs_progs : fs_progs)[key] = prog;
+        return true;
+    };
+    if (made(dk_names[kind == 'v' ? 0 : 1])) return true;
+    if (kind == 'v' || !made(dk_long_names)) return false;
+    lean_wanted.insert(key);
     return true;
 }
 void dk_names_add(char kind, u64 key, u64 name) {
@@ -622,7 +637,7 @@ void dk_names_add(char kind, u64 key, u64 name) {
     // (through the card's writer thread, as stages.txt: a write and a flush here held the GPU thread for each new stage)
     char line[64];
     if (kind == 'v') snprintf(line, sizeof line, "V%d %016llx %016llx\n", dk_vshape(), (unsigned long long)key, (unsigned long long)name);
-    else snprintf(line, sizeof line, "%c %016llx %016llx\n", kind, (unsigned long long)key, (unsigned long long)name);
+    else snprintf(line, sizeof line, "F%d %016llx %016llx\n", DK_FSHAPE, (unsigned long long)key, (unsigned long long)name);
     card_put(cache_dir + "/dkmap.txt", line, true);
 }
 #endif
@@ -865,7 +880,10 @@ void *async_main(void *) {
             j = std::move(q.front());
             q.pop_front();
         }
-        if (j.src.empty()) j.src = read_text(stage_path(j.kind, j.key));
+        if (j.src.empty()) {
+            j.src = read_text(stage_path(j.kind, j.key));
+            if (j.kind == 'f') j.src = shader_text::lean_fs(std::move(j.src));
+        }
         if (j.src.empty() || (j.bg && card_text_foreign(j.src))) {  // (no text on the card for this GL after all: given back as not tried)
             std::lock_guard<std::mutex> lk(aq_mu);
             aq_done.push_back({j.kind, j.key, std::string(), 0, ~0ull, j.bg});
@@ -1241,10 +1259,51 @@ FsPick fs_as_before(const DrawState &ds) {  // (shader_wait = 0: fs_choice and f
     r.how = uber ? FS_UBER : fs_deferred(ds, r.fk) ? FS_SKIP : FS_OWN;
     return r;
 }
+#ifdef DKGL
+// A state's alpha test alone (shader_text::alpha_only_fs), for a draw that leaves its depth first: asked for once, 0 until it is made
+struct DepthProgram {
+    GLuint prog = 0;
+    u64 hash = 0;
+    bool never = false;
+};
+std::unordered_map<u64, DepthProgram> depth_programs;
+GLuint depth_program(const DrawState &ds, u64 fk) {
+    const auto [it, first] = depth_programs.try_emplace(fk);
+    DepthProgram &x = it->second;
+    if (x.prog || x.never || (!first && dkgl_shader_pending(x.hash, 0) == 1)) return x.prog;
+    const std::string text = shader_text::alpha_only_fs(fs_source(ds, fk));
+    if (text.empty()) {
+        x.never = true;
+        return 0;
+    }
+    const char *p = text.c_str();
+    const GLuint made = glCreateShaderProgramv(GL_FRAGMENT_SHADER, 1, &p);
+    x.hash = dkgl_last_hash;
+    GLint ok = 0;
+    if (made) glGetProgramiv(made, GL_LINK_STATUS, &ok);
+    if (ok) return x.prog = made;
+    if (made) glDeleteProgram(made);
+    if (!dkgl_shader_pending(x.hash, 0)) x.never = true;  // (nothing compiles here, or it can't be)
+    return 0;
+}
+#endif
+// a draw with a state whose shader is an older build's longer one: its text, for lean_step
+void lean_note([[maybe_unused]] const DrawState &ds, [[maybe_unused]] u64 fk) {
+#ifdef DKGL
+    if (lean_wanted.empty() || !lean_wanted.erase(fk)) return;
+    fs_source(ds, fk);
+    lean_q.push_back(fk);
+#endif
+}
 FsPick fs_pick(const DrawState &ds) {
     const int m = wait_now();
-    if (!m) return fs_as_before(ds);
+    if (!m) {
+        const FsPick was = fs_as_before(ds);
+        lean_note(ds, was.fk);
+        return was;
+    }
     FsPick r{fs_key_of(ds), FS_OWN, 0};
+    lean_note(ds, r.fk);
     const auto own = fs_progs.find(r.fk);
     GLuint p = own != fs_progs.end() ? own->second : 0;
     if (own == fs_progs.end()) p = fs_request(ds, r.fk);
@@ -1330,6 +1389,49 @@ bool compile_pending() {  // true: it made one
     return false;
 }
 
+#ifdef DKGL
+// The longer fragment shaders of an older build's cache (dk_long_names), made again in fewer instructions while the game draws with them:
+// each frame, when nothing else waits for a shader, one is asked of the compile thread or, compiled, takes its place.
+void lean_step() {
+    static u64 waiting, waiting_hash;
+    static u32 done;
+    if (!waiting) {
+        if (lean_q.empty()) return;
+        waiting = lean_q.front(), waiting_hash = 0;
+        lean_q.pop_front();
+    } else if (dkgl_shader_pending(waiting_hash, 0) == 1) {
+        return;
+    }
+    const u64 fk = waiting;
+    const auto src = fs_sources.find(fk);
+    const auto prog = fs_progs.find(fk);
+    if (src == fs_sources.end() || prog == fs_progs.end()) {  // (the caches reset meanwhile)
+        waiting = 0;
+        return;
+    }
+    const char *p = src->second.c_str();
+    const GLuint made = glCreateShaderProgramv(GL_FRAGMENT_SHADER, 1, &p);
+    GLint ok = 0;
+    if (made) glGetProgramiv(made, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        if (made) glDeleteProgram(made);
+        // (with the compile thread now; asked for already, or nothing compiles here: the longer one stays)
+        if (waiting_hash || !dkgl_shader_pending(dkgl_last_hash, 0)) waiting = 0;
+        else waiting_hash = dkgl_last_hash;
+        return;
+    }
+    dk_names_add('f', fk, dkgl_last_hash);
+    prog->second = made;  // (the other stays loaded: a list the GPU still has may draw with it)
+    for (auto &kv : pipes)
+        if (kv.second) glDeleteProgramPipelines(1, &kv.second);
+    pipes.clear();
+    state_valid = pipe_valid = false;
+    waiting = 0;
+    if (++done == 1 || done % 50 == 0)
+        LOG("[gl] %u of an older build's fragment shaders made again in fewer instructions, %u asked for\n", done, (unsigned)lean_q.size());
+}
+#endif
+
 // The last sessions' shaders, one a frame, while the game already runs (preload = 1), as Dusklight's pipeline cache has it on the Switch
 // (github.com/HayatoG/dusklight: known pipelines compiled in the background, a notice with the count, what isn't ready drawn later):
 // the half minute the bar took is spent in the title screen instead. There a worker thread compiles; this Mesa compiles on the thread
@@ -1358,8 +1460,9 @@ void preload_step() {
             async_push(kind, key, std::string(), true);
             continue;
         }
-        const std::string src = read_text(stage_path(kind, key));
+        std::string src = read_text(stage_path(kind, key));
         if (src.empty()) continue;
+        if (kind == 'f') src = shader_text::lean_fs(std::move(src));  // (an older build's text)
 #ifdef DKGL
         if (kind == 'v' && src.find("for (int it") != std::string::npos) continue;  // (as dk_names_read: made when a draw asks)
 #endif
@@ -1522,7 +1625,8 @@ void precompile_from_card() {
             continue;
         }
 #endif
-        const std::string src = read_text(stage_path(kind, key));
+        std::string src = read_text(stage_path(kind, key));
+        if (kind == 'f') src = shader_text::lean_fs(std::move(src));
 #ifdef DKGL
         if (kind == 'v' && src.find("for (int it") != std::string::npos) continue;
 #endif
@@ -1558,19 +1662,17 @@ bool state_valid;  // set_state's record is what GL has (blits, clears and prese
 u32 want_handheld = 3, want_docked = 4;  // (gl_set_scale)
 u32 wanted_scale() { return appletGetOperationMode() == AppletOperationMode_Console ? want_docked : want_handheld; }
 u32 init_scale() { return res_scale = wanted_scale(); }
-// The automatic step down (auto_res in switch.txt: 0 never, the default; 1 handheld only; 2 docked too). game Z2, a 60 fps
-// game, ran at 30 to 40 in some zones on a Switch Lite at 3x with the GPU thread 24% busy and the game's threads 15%: 6521 ms of each
-// 10 s went waiting in the buffer swap, 19 ms a frame, where the title screen waits 0.4 ms (log, 2026-12-08). The swap interval is 0, so
-// that wait is the GPU still drawing the frames before: 94 draws and 52 thousand vertices a frame into one 1200x720 target, no copy or
-// pass of ours among them. While it lasts the scale goes down a step (not under 2x), and back up after a calm minute; a step up that
-// has to be taken back doubles the wait for the next one (auto_scale_step).
-int auto_res_mode = 0;  // (off unless asked for: the user wants a warning in the menu, not a change of resolution, 2026-12-08)
-u32 auto_drop, auto_base;  // steps under the wanted scale now; the wanted scale they were taken from (the menu or docking: none again)
-u32 target_scale() {
-    const u32 w = wanted_scale();
-    if (w != auto_base) auto_base = w, auto_drop = 0;
-    return w - std::min(auto_drop, w > 2 ? w - 2 : 0u);
-}
+u32 target_scale() { return wanted_scale(); }
+
+// Dynamic resolution (the menu's, off unless chosen). The images stay at res_scale; where the GPU can't keep up, the top screen's scene is
+// drawn into the part of them that a lower scale fills, in steps of a quarter, and is enlarged to all of it when anything but a draw reads
+// it. So a change of scale makes nothing again, and nothing but the draws knows of it. The scale is a whole number of quarters (`q` below);
+// a target takes a new one only where it holds nothing yet: at its clear.
+int dyn_mode;     // 0 off, 1 down to 75% of the resolution chosen, 2 down to 50%
+bool dyn_on;      // it is on and can do something here (dyn_step, at each swap)
+u32 dyn_q = 4;    // what a scene that begins now is drawn at
+u32 draw_q = 4;   // what the draw being made is
+u32 dyn_scenes, dyn_enlarged, dyn_depths;  // for the log: scenes begun under the resolution chosen, pictures and depths enlarged
 
 struct Target {
     u32 addr, fmt, w, h, bytes;  // (w, h: the 3DS's size; the texture is res_scale times that)
@@ -1595,6 +1697,15 @@ struct Target {
     u32 in_list = 0;         // the command list that last drew it, and for metal_list_end: how many have since it was last left alone
     u32 lists = 0;
     u64 list_frame = 0;
+    // (dynamic resolution)
+    u32 q = 0;               // quarters of the 3DS's size its picture is at (0: all of the texture, res_scale * 4)
+    bool blank = false;      // all of it one value since its clear: at any scale
+    bool fresh = false;      // cleared, or a screen has had it, and nothing drawn since: a picture begins
+    bool scene = false;      // what is being drawn into it is a top screen's scene
+    u32 pass_n = 0, depth_last = 0, depth_end = 0;  // the scene's draws, the last of them that used the depth, and the scene before's
+    u32 dear = 0;            // a depth: grows with each time it was made another size
+    u32 flat_miss = 0;       // times a draw with depth came after the ones taken for what goes over the scene
+    GLuint alt_tex = 0;      // the texture its picture is enlarged into, changed for its own
 };
 u64 write_seq, target_uses, target_uids;
 std::vector<std::unique_ptr<Target>> targets;
@@ -1643,9 +1754,22 @@ GLuint native_tex(bool depth, u32 w, u32 h) {
     return cache[key] = t;
 }
 
+// After a linear blit that enlarged w x h pixels from (0, y0) to W x H, the framebuffers still bound: its outermost pixels again, from the
+// source's own alone. The blit reads between pixels, and at the edges the next one isn't of the picture. (A source one pixel wide for a
+// destination one wide is read at its middle.)
+void blit_edges(GLint y0, GLint w, GLint h, GLint W, GLint H) {
+    if (W <= w || H <= h) return;
+    glBlitFramebuffer(w - 1, y0, w, y0 + h, W - 1, 0, W, H, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    for (int first = y0 > 0 ? 0 : 1; first < 2; first++) {
+        const GLint sy = first ? y0 + h - 1 : y0, dy = first ? H - 1 : 0;
+        glBlitFramebuffer(0, sy, w, sy + 1, 0, dy, W, dy + 1, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        glBlitFramebuffer(w - 1, sy, w, sy + 1, W - 1, dy, W, dy + 1, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    }
+}
+
 // a blit from one texture to another, of colour or of depth and stencil (which only goes nearest; the stencil only if it holds one:
 // deko3d's is nine draws)
-void blit_tex(GLuint from, u32 fw, u32 fh, GLuint to, u32 tw, u32 th, bool depth, bool linear, bool stencil = true) {
+void blit_tex(GLuint from, u32 fw, u32 fh, GLuint to, u32 tw, u32 th, bool depth, bool linear, bool stencil = true, bool edges = false) {
     state_valid = pipe_valid = false;
     static GLuint rf, df;
     if (!rf) glGenFramebuffers(1, &rf), glGenFramebuffers(1, &df);
@@ -1669,14 +1793,121 @@ void blit_tex(GLuint from, u32 fw, u32 fh, GLuint to, u32 tw, u32 th, bool depth
     glStencilMask(0xff);
     glBlitFramebuffer(0, 0, fw, fh, 0, 0, tw, th, !depth ? GL_COLOR_BUFFER_BIT : stencil ? GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT : GL_DEPTH_BUFFER_BIT,
                       depth || !linear ? GL_NEAREST : GL_LINEAR);
+    if (edges) blit_edges(0, fw, fh, tw, th);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
     glDrawBuffer(GL_BACK);
 }
 
+u32 full_q() { return res_scale * 4; }
+u32 q_of(const Target &t) { return t.q ? t.q : full_q(); }
+// t's picture at another scale: into its other texture, which takes the place of its own
+void set_q(Target &t, u32 q) {
+    const u32 from = q_of(t), full = full_q();
+    if (q == full) q = 0;
+    if (t.blank || from == (q ? q : full)) {
+        t.q = q;
+        return;
+    }
+    if (!t.alt_tex) {
+        GLint unit;  // (as padded_texture: a unit no draw uses, the draw's own bindings stay)
+        glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
+        glGenTextures(1, &t.alt_tex);
+        glActiveTexture(GL_TEXTURE11);
+        glBindTexture(GL_TEXTURE_2D, t.alt_tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+        if (t.depth) glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, t.w * res_scale, t.h * res_scale, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, nullptr);
+        else glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, t.w * res_scale, t.h * res_scale, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        if (!t.depth && (t.fmt == 1 || t.fmt == 3)) glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ONE);  // (sample_alpha_as_one)
+        glActiveTexture((GLenum)unit);
+    }
+    const u32 to = q ? q : full;
+    const bool stencil = t.depth && t.fmt == 3;
+    if (stencil && t.st_zero) {  // (its stencil is all 0: a clear, where copying it is a draw a bit)
+        static GLuint cf;
+        if (!cf) glGenFramebuffers(1, &cf);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, cf);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, t.alt_tex, 0);
+        glDrawBuffer(GL_NONE);
+        glDisable(GL_SCISSOR_TEST);
+        glDepthMask(GL_TRUE);
+        glStencilMask(0xff);
+        glClearBufferfi(GL_DEPTH_STENCIL, 0, 1.0f, 0);
+    }
+    blit_tex(t.tex, t.w * from / 4, t.h * from / 4, t.alt_tex, t.w * to / 4, t.h * to / 4, t.depth, true, stencil && !t.st_zero, !t.depth && t.q);
+    std::swap(t.tex, t.alt_tex);
+    const GLenum at = t.depth ? GL_DEPTH_STENCIL_ATTACHMENT : GL_COLOR_ATTACHMENT0;
+    const u32 self = (u32)(uintptr_t)&t;
+    for (auto &kv : fbos)
+        if (self == (u32)(t.depth ? kv.first : kv.first >> 32)) {
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, kv.second);
+            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, at, GL_TEXTURE_2D, t.tex, 0);
+        }
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    t.q = q;
+    t.version++;
+    (t.depth ? dyn_depths : dyn_enlarged)++;
+}
+// before anything but a draw reads or writes part of t: its picture on all of its texture
+inline void whole(Target &t) {
+    if (t.q) set_q(t, full_q());
+}
+// (all of t is about to be replaced)
+inline void replaced(Target &t) { t.q = 0, t.blank = false; }
+
+// The scale of a draw into c and d (dyn_on). d is let go of where the draw makes no use of it (depth_used: it tests, writes or has a stencil).
+// The scene is what comes up to the last draw that used the depth in the scene before; what is drawn flat over it after that, the game's
+// texts and figures, goes at the resolution chosen, over the scene enlarged. A picture begins at a clear, or once a screen has had the last
+// one: a game draws both screens' into one target with no clear at all, the lower one flat, then the top one's scene and what goes over it
+// (what the target holds is then made smaller first: most of the time nothing of it is left to be seen, but it can't be known).
+u32 dyn_draw(Target *c, Target *&d, const DrawState &ds, bool depth_used) {
+    // (a depth with something in it made another size is a pass over all of it: a target that asks for that often stays whole for a while)
+    const auto depth_to = [&](u32 q) {
+        if (!d->blank && q_of(*d) != q) d->dear = std::min(d->dear + 60, 900u);
+        set_q(*d, q);
+    };
+    if (c->fresh) {
+        // (the top screen's, 400 long; the lower one's is flat most of the time, and small)
+        const bool top = c->h >= 400 && ds.vp_hh * 2 > 320 && !((c->w | c->h) & 3) && !(d && d->dear >= 240);
+        // Begun by a background put over whatever was there, its depth with it, and no clear of either: some games' way. Nothing
+        // of what they hold is kept, so there is nothing to make another size (a pass over each, a frame).
+        if (top && d && ds.depth_write && (!ds.depth_test || ds.depth_func == 1) && !ds.alpha_test && ds.scissor_mode != 1) {
+            if (ds.color_write && ds.color_mask == 0xffffffffu && (ds.blend ? ds.sf_rgb == 1 && ds.sf_a == 1 && !ds.df_rgb && !ds.df_a && !ds.eq_rgb && !ds.eq_a
+                                                                            : ds.logic_op == 3))
+                c->q = 0, c->blank = true;
+            if (d->fmt != 3 || (ds.stencil ? ds.st_func == 1 && ds.st_zpass <= 2 && ds.st_zpass && ds.st_mask_w == 0xff : d->st_zero)) d->q = 0, d->blank = true;
+        }
+        if (d && d->dear) d->dear--;
+        set_q(*c, top ? dyn_q : full_q());
+        if (top) {
+            if (c->flat_miss) c->flat_miss--;
+            c->depth_end = c->depth_last, c->depth_last = c->pass_n = 0;
+            if (c->q) dyn_scenes++;
+        }
+        c->scene = top, c->fresh = false;
+    }
+    if (d && c->q != d->q) {
+        if (!depth_used) d = nullptr;
+        else {
+            // (the depth again after what was taken for the last of it)
+            if (c->scene && c->pass_n && !c->q && dyn_q != full_q()) c->flat_miss = std::min(c->flat_miss + 240, 600u);
+            depth_to(q_of(*c));
+        }
+    }
+    if (c->scene) {
+        const u32 n = ++c->pass_n;
+        if (d && depth_used) c->depth_last = n;
+        else if (c->q && c->depth_end && n > c->depth_end && c->flat_miss < 120) d = nullptr, whole(*c);
+    }
+    return q_of(*c);
+}
+
 void upload(Target &t) {
     u8 *mem = pptr(t.addr);
     if (!mem) return;
+    replaced(t);
     pixels.resize((size_t)t.w * t.h);
     glBindTexture(GL_TEXTURE_2D, t.tex);
     if (!t.depth) {
@@ -1727,6 +1958,7 @@ void upload(Target &t) {
 void write_back(Target &t) {
     u8 *mem = pptr(t.addr);
     if (!mem || !gl_ready) return;
+    whole(t);
     pixels.resize((size_t)t.w * t.h);
     // at the 3DS's size first, when the target is drawn larger: a sample a pixel, as the 3DS's own pixel centres
     GLuint src = t.tex;
@@ -1878,6 +2110,7 @@ bool peek_target(u32 addr, u32 bytes) {
     const u32 from = addr > t.addr ? addr - t.addr : 0, to = std::min(addr + bytes, t.addr + t.bytes) - t.addr;
     const u32 first = from / tile, last = (to - 1) / tile;
     if (last - first >= 4) return false;
+    whole(t);
     // (the same tiles asked for again with nothing drawn since are in memory already)
     static struct {
         GLuint tex;
@@ -1973,6 +2206,7 @@ bool peek_target(u32 addr, u32 bytes) {
 // the GPU wrote t: newer than memory, and its aliases out of date
 void mark_drawn(Target *t) {
     t->version++;
+    t->blank = false;
     t->in_list = list_serial;
     t->gpu_newer = true;
     t->seq = ++write_seq;
@@ -2010,6 +2244,8 @@ void depth_rows_blit(Target &src, Target &dst) {
     const s64 off = ((s64)dst.addr - (s64)src.addr) / (s64)(src.w * depth_bpp(src.fmt));  // the source's row where the destination starts
     const s64 r0 = std::max<s64>(0, off), r1 = std::min<s64>(src.h, off + dst.h);
     if (r1 <= r0) return;
+    whole(src), whole(dst);
+    dst.blank = false;
     state_valid = pipe_valid = false;
     static GLuint rf, df;
     if (!rf) glGenFramebuffers(1, &rf), glGenFramebuffers(1, &df);
@@ -2122,6 +2358,7 @@ void drop_target(size_t i) {
         }
     }
     glDeleteTextures(1, &o.tex);
+    if (o.alt_tex) glDeleteTextures(1, &o.alt_tex);
     if (o.pad_tex) glDeleteTextures(1, &o.pad_tex);
     if (o.dcol_tex) glDeleteTextures(1, &o.dcol_tex);
     targets.erase(targets.begin() + i);
@@ -2450,7 +2687,7 @@ u32 fragment_uniforms(const DrawState &ds, u8 *out, bool uber) {
     u->depth[0] = ds.depth_scale;
     u->depth[1] = ds.depth_offset;
     u->depth[2] = (float)ds.alpha_ref;
-    u->depth[3] = (float)res_scale;  // the render target's res_scale (the scissor's test in window pixels divides by it)
+    u->depth[3] = draw_q * 0.25f;  // the scale it is drawn at (the scissor's test in window pixels divides by it)
     u->scissor[0] = ds.sc_x1, u->scissor[1] = ds.sc_y1, u->scissor[2] = ds.sc_x2, u->scissor[3] = ds.sc_y2;
     for (u32 k = 0; k < 6; k++) put_rgba(u->konst[k], ds.tev[k].konst);
     put_rgba(u->tevinit[0], ds.tev_init_out);
@@ -2472,7 +2709,14 @@ u32 fragment_uniforms(const DrawState &ds, u8 *out, bool uber) {
             put3(d.spec1, s.spec1);
             put3(d.diffuse, s.diffuse);
             put3(d.ambient, s.ambient);
-            put3(d.pos, s.pos);
+            // a light with a direction and no distance: its vector of length 1, which shader_text::lean_fs counts on
+            const float len2 = s.pos[0] * s.pos[0] + s.pos[1] * s.pos[1] + s.pos[2] * s.pos[2];
+            if (s.directional && !s.dist_atten && len2 > 0) {
+                const float by = 1.0f / sqrtf(len2), unit[3] = {s.pos[0] * by, s.pos[1] * by, s.pos[2] * by};
+                put3(d.pos, unit);
+            } else {
+                put3(d.pos, s.pos);
+            }
             put3(d.spot, s.spot);
             d.att[0] = s.da_scale;
             d.att[1] = s.da_bias;
@@ -2552,7 +2796,7 @@ void set_state(const DrawState &ds, bool has_depth) {
     k.scissor_mode = ds.scissor_mode;
     if (ds.scissor_mode == 3) k.sc[0] = ds.sc_x1, k.sc[1] = ds.sc_y1, k.sc[2] = ds.sc_x2, k.sc[3] = ds.sc_y2;
     k.cull = ds.cull, k.color_mask = ds.color_write ? ds.color_mask : 0, k.color_write = ds.color_write, k.blend = ds.blend;
-    k.logic_op = (u8)ds.logic_op, k.scale = res_scale, k.has_depth = has_depth;
+    k.logic_op = (u8)ds.logic_op, k.scale = draw_q, k.has_depth = has_depth;
     if (ds.blend) {
         k.f[0] = (u8)ds.sf_rgb, k.f[1] = (u8)ds.df_rgb, k.f[2] = (u8)ds.eq_rgb, k.f[3] = (u8)ds.sf_a, k.f[4] = (u8)ds.df_a, k.f[5] = (u8)ds.eq_a;
         k.blend_color = ds.blend_color;
@@ -2565,7 +2809,7 @@ void set_state(const DrawState &ds, bool has_depth) {
     if (state_valid && !memcmp(&k, &state_sent, sizeof k)) return;
     state_sent = k;
     state_valid = true;
-    const float S = (float)res_scale;
+    const float S = draw_q * 0.25f;
     {  // each viewport a target is drawn with, once: for the log (which part of a shared target a screen's draws go to)
         static std::vector<u64> seen;
         const u64 key = (u64)ds.rt.color_addr << 32 ^ (u64)(u32)(s32)ds.vp_x << 48 ^ (u64)(u32)(s32)ds.vp_y << 36 ^ (u64)(u32)(ds.vp_hw * 2) << 12 ^ (u32)(ds.vp_hh * 2) ^
@@ -2583,7 +2827,8 @@ void set_state(const DrawState &ds, bool has_depth) {
         const s32 w = ds.rt.w, h = ds.rt.h;
         const s32 x1 = std::clamp<s32>(ds.sc_x1, 0, w), x2 = std::clamp<s32>(ds.sc_x2, 0, w);
         const s32 y1 = std::clamp<s32>(ds.sc_y1, 0, h), y2 = std::clamp<s32>(ds.sc_y2, 0, h);
-        glScissor(x1 * (s32)res_scale, y1 * (s32)res_scale, std::max(0, x2 - x1) * (s32)res_scale, std::max(0, y2 - y1) * (s32)res_scale);
+        const auto at = [](s32 v) { return (v * (s32)draw_q + 2) >> 2; };  // (rounded: a pixel is in where its centre is)
+        glScissor(at(x1), at(y1), std::max(0, at(x2) - at(x1)), std::max(0, at(y2) - at(y1)));
     } else {
         glDisable(GL_SCISSOR_TEST);
     }
@@ -2599,7 +2844,12 @@ void set_state(const DrawState &ds, bool has_depth) {
     glColorMask((m & 0xff) != 0, (m & 0xff00) != 0, (m & 0xff0000) != 0, (m & 0xff000000u) != 0);
     static const GLenum k_rop[16] = {GL_CLEAR, GL_AND, GL_AND_REVERSE, GL_COPY, GL_SET, GL_COPY_INVERTED, GL_NOOP, GL_INVERT,
                                      GL_NAND, GL_OR, GL_NOR, GL_XOR, GL_EQUIV, GL_AND_INVERTED, GL_OR_REVERSE, GL_OR_INVERTED};
-    if (ds.blend) {
+    // (blending that takes the new colour whole is no blending: the GPU needn't read the old one, nor draw what an opaque draw covers)
+    const bool replaces = ds.sf_rgb == 1 && ds.sf_a == 1 && !ds.df_rgb && !ds.df_a && !ds.eq_rgb && !ds.eq_a;
+    if (ds.blend && replaces) {
+        glDisable(GL_BLEND);
+        glDisable(GL_COLOR_LOGIC_OP);
+    } else if (ds.blend) {
         glDisable(GL_COLOR_LOGIC_OP);
         glEnable(GL_BLEND);
         static const GLenum k_factor[15] = {GL_ZERO, GL_ONE, GL_SRC_COLOR, GL_ONE_MINUS_SRC_COLOR, GL_DST_COLOR, GL_ONE_MINUS_DST_COLOR, GL_SRC_ALPHA,
@@ -2689,6 +2939,16 @@ void depth_colour_update(Target &t);  // below, by the presenting shaders
 // before a draw's framebuffer is bound: the depth targets its texture units read as colour, made up to date (a pass of their own)
 void prepare_depth_samples(const DrawState &ds) {
     if (!ds.need_shade) return;
+    if (dyn_on)  // (and those drawn at another scale, whole)
+        for (u32 k = 0; k < 3; k++) {
+            const TexUnitState &t = ds.tex[k];
+            if (!ds.need_tex[k] || t.null_tex) continue;
+            bool padded, as_colour;
+            u32 above;
+            for (u32 f = 0, n = k == 0 && (t.type == 1 || t.type == 4) ? 6 : 1; f < n; f++)
+                if (!t.face[f])
+                    if (Target *rt = target_at(t.face_addr[f], t.w, t.h, t.fmt, &padded, &as_colour, &above)) whole(*rt);
+        }
     for (u32 k = 0; k < 3; k++) {
         const TexUnitState &t = ds.tex[k];
         if (!ds.need_tex[k] || t.null_tex || t.face[0]) continue;
@@ -2951,6 +3211,17 @@ void metal_flush(const RTConfig &rt, const MBatch &mb) {
     if (d) ensure_synced(d);
     for (const MSeg &seg : mb.segs)
         if (!(seg.ds->skip || seg.ds->shadow_mode || seg.ds->gas)) prepare_depth_samples(*seg.ds);
+    draw_q = full_q();
+    if (dyn_on) {
+        const DrawState *first = nullptr;
+        bool depth_used = false;
+        for (const MSeg &seg : mb.segs)
+            if (!(seg.ds->skip || seg.ds->shadow_mode || seg.ds->gas)) {
+                if (!first) first = seg.ds;
+                depth_used |= seg.ds->stencil || seg.ds->depth_write || (seg.ds->depth_test && seg.ds->depth_func != 1);
+            }
+        if (first) draw_q = dyn_draw(c, d, *first, depth_used);
+    }
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo_for(c, d));
 
     // vertices and indices, the whole batch at once
@@ -3351,7 +3622,6 @@ void gl_set_scale(u32 handheld, u32 docked) {
     want_handheld = std::clamp<u32>(handheld, 1, 5);
     want_docked = std::clamp<u32>(docked, 1, 5);
 }
-void gl_set_auto_res(int mode) { auto_res_mode = mode; }  // (switch.txt's auto_res: target_scale)
 u32 gl_res_scale() { return res_scale; }
 
 // A texture that is a piece of the memory of colour targets the GPU drew after memory was last written: a game samples the six
@@ -4026,6 +4296,8 @@ bool gl_draw(const Gx2Draw &d) {
         prepare_depth_samples(ds);
         prep_depth_ns += now_ns() - p0;
     }
+    draw_q = full_q();
+    if (dyn_on && !f60_rep) draw_q = dyn_draw(c, dt, ds, ds.stencil || ds.depth_write || (ds.depth_test && ds.depth_func != 1));
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo_for(c, dt));
 
     if (!hw_vao) {
@@ -4217,6 +4489,14 @@ bool gl_draw(const Gx2Draw &d) {
                 (unsigned)t0.wrap_s, (unsigned)t0.wrap_t);
         }
     }
+#ifdef DKGL
+    // (dkgl.cpp: depth first) a draw of which only the nearest pixels can show, and whose shader does no more than its alpha test to them
+    if (dkgl_depth_first() && dt && pick.how != FS_LIKE && ds.depth_test && ds.depth_write && ds.color_write && ds.need_shade && !ds.stencil &&
+        !ds.wbuffer && ds.scissor_mode != 1) {
+        if (!ds.alpha_test) dkgl_next_draw(1, 0);
+        else if (const GLuint p = uber ? 0 : depth_program(ds, fk)) dkgl_next_draw(2, p);
+    }
+#endif
     const GLenum mode = d.topology == 1 ? GL_TRIANGLE_STRIP : d.topology == 2 ? GL_TRIANGLE_FAN : GL_TRIANGLES;
     const GLenum index_type = d.index_u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE;
 #ifdef DKGL
@@ -4367,6 +4647,9 @@ void reset_caches() {
     }
     vps.clear();
     fs_sources.clear();
+#ifdef DKGL
+    lean_q.clear(), lean_wanted.clear(), depth_programs.clear();
+#endif
     vs_pending.clear();
     vs_pending_set.clear();
     fs_pending.clear();
@@ -4468,6 +4751,7 @@ bool gl_texture_copy_part(u32 in_paddr, u32 out_paddr, u32 size, u32 in_width_ga
         if (overlaps(src->addr, src->bytes, out_paddr, w * rows * bpp)) continue;  // (get_target would drop the source)
         Target *dst = get_target(out_paddr, w, rows, src->fmt, false);
         if (dst == src) return false;
+        whole(*src), replaced(*dst);
         static GLuint rf, df;
         if (!rf) glGenFramebuffers(1, &rf), glGenFramebuffers(1, &df);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, rf);
@@ -4538,6 +4822,7 @@ bool gl_texture_copy_tiles(u32 in_paddr, u32 out_paddr, u32 size, u32 in_width_g
     if (!t || !fits(*t, in_paddr, in) || !fits(*t, out_paddr, out)) return false;
     if (in.x < out.x + out.w && out.x < in.x + in.w && in.y < out.y + out.h && out.y < in.y + in.h) return false;  // (onto itself: in its order)
     ensure_synced(t);
+    whole(*t);
     static GLuint rf, df;
     if (!rf) glGenFramebuffers(1, &rf), glGenFramebuffers(1, &df);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, rf);
@@ -4606,6 +4891,7 @@ bool gl_texture_copy(u32 in_paddr, u32 out_paddr, u32 size, u32 in_width_gap, u3
     Target *dst = get_target(out_paddr, w, h, src->fmt, false);
     if (dst == src) return false;
     ensure_synced(dst);  // what the copy leaves alone, from memory
+    whole(*src), whole(*dst);
     // the source's rows top to bottom into the destination's top rows: GL rows h - src->h .. h of it, at the internal resolution
     static GLuint rf, df;
     if (!rf) glGenFramebuffers(1, &rf), glGenFramebuffers(1, &df);
@@ -4812,6 +5098,8 @@ void clear_target(Target &tg, const u8 *pat) { clear_target_rows(tg, pat, 0, 0);
 void clear_target_rows(Target &tg, const u8 *pat, u32 row0, u32 row1, u32 col0, u32 col1) {
     const bool some_cols = col1 > col0 && col1 - col0 < tg.w;
     Target *hit = &tg;
+    if (row1 > row0 || some_cols) whole(tg), tg.blank = false;
+    else tg.q = 0, tg.blank = tg.fresh = true;
     const u64 f60_v0 = hit->version++;
     static GLuint cfbo;
     if (!cfbo) glGenFramebuffers(1, &cfbo);
@@ -4974,6 +5262,8 @@ GLuint link(const char *vs, const char *fs) {
 
 // (ensure_synced's: a colour target's pixels from another over the same memory)
 void alias_blit(Target &src, Target &dst) {
+    whole(src), whole(dst);
+    dst.blank = false;
     static GLuint prog, fbo;
     if (!prog) {
         static const char *fs = shader_text::alias_fs;
@@ -5020,6 +5310,7 @@ void alias_blit(Target &src, Target &dst) {
 // an RGBA8 texel decodes as A, B, G and R. Two full-screen passes into a colour texture of the target's size (the depth, then the stencil,
 // through GL_DEPTH_STENCIL_TEXTURE_MODE), again only when the target has changed.
 void depth_colour_update(Target &t) {
+    whole(t);
     const u32 S = res_scale;
     if (t.dcol_tex && t.dcol_scale == S && t.dcol_version == t.version) return;
     static GLuint fbo, prog_d, prog_s;
@@ -5495,6 +5786,7 @@ bool transfer_to_target(Target &src, u32 row0, u32 out_paddr, u32 out_w0, u32 ou
     drop_displays(out_paddr, out_size, true);
     Target *dst = get_target(out_paddr, w, h, fmt, false);
     if (dst == &src) return false;
+    whole(src), replaced(*dst);
     for (auto &t : targets)  // all of it replaced: aliases inside it keep nothing of their own
         if (same_memory(*t, *dst) && t->addr >= dst->addr && t->addr + t->bytes <= dst->addr + dst->bytes) t->gpu_newer = false;
     dst->gpu_newer = false;
@@ -5613,6 +5905,9 @@ bool metal_defer_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims
     d->out_w = out_w, d->out_h = out_h, d->out_fmt = out_fmt, d->flip = flip;
     d->in_memory = false;
     d->hash = pptr(out_paddr) ? hash_bytes(pptr(out_paddr), out_size) : 0;
+    src->fresh = true;
+    // (enlarged by the copy itself, where the rows it takes start at a pixel of the smaller picture)
+    if (src->q && ((src->h - row0 - out_h0) & 3 || (out_w0 | out_h0) & 3)) whole(*src);
     // the input's memory rows row0 .. row0 + out_h0 - 1 are GL rows h - row0 - out_h0 .. h - row0 - 1; linear filtering at exactly 2:1
     // averages pairs (and 2x2 blocks), as the transfer does
     if (!src_fbo) glGenFramebuffers(1, &src_fbo);
@@ -5624,8 +5919,10 @@ bool metal_defer_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims
     glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, d->tex, 0);
     glDisable(GL_SCISSOR_TEST);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    const GLint y0 = (GLint)(src->h - row0 - out_h0), S = (GLint)res_scale;
-    glBlitFramebuffer(0, y0 * S, out_w0 * S, (y0 + out_h0) * S, 0, 0, out_w * S, out_h * S, GL_COLOR_BUFFER_BIT, hs || vs ? GL_LINEAR : GL_NEAREST);
+    const GLint y0 = (GLint)(src->h - row0 - out_h0), S = (GLint)res_scale, q = (GLint)q_of(*src);
+    glBlitFramebuffer(0, y0 * q / 4, out_w0 * q / 4, (y0 + out_h0) * q / 4, 0, 0, out_w * S, out_h * S, GL_COLOR_BUFFER_BIT,
+                      hs || vs || src->q ? GL_LINEAR : GL_NEAREST);
+    if (src->q) blit_edges(y0 * q / 4, out_w0 * q / 4, out_h0 * q / 4, out_w * S, out_h * S);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
     if (f60_want.load(std::memory_order_relaxed)) f60_record_xfer(*src, row0, out_paddr, out_w0, out_h0, out_w, out_h, flip, hs || vs);
@@ -5700,6 +5997,10 @@ void report_stats() {
     LOG("[gl] on the GPU too: rows of a depth target from another %u; since the start, tiles copied inside a target %u, fills of some of a target's tiles %u\n", depth_row_blits,
         tile_copies, part_fills);
     gpu_copies = alias_blits = depth_row_blits = 0;
+    if (dyn_on)
+        LOG("[gl] dynamic resolution: %.2fx now of %ux; %u scenes drawn smaller, %u of them enlarged before what goes over them, %u depths enlarged\n",
+            dyn_q / 4.0, res_scale, dyn_scenes, dyn_enlarged, dyn_depths);
+    dyn_scenes = dyn_enlarged = dyn_depths = 0;
     LOG("[gl] render targets: sampled as textures %llu; write-backs for CPU reads %u (and %u reads of a few tiles), for partial CPU writes %u; targets the CPU wrote %u "
         "(definite) %u (cache flush), small targets at the end of a list %u\n", (unsigned long long)rtt_samples, wb_reads, wb_peeks, wb_prewrites, up_definite, up_maybe, wb_lists);
     rtt_samples = 0;
@@ -5718,6 +6019,7 @@ void rescale(u32 s) {
     fbos.clear();
     for (auto &t : targets) {
         glDeleteTextures(1, &t->tex);
+        if (t->alt_tex) glDeleteTextures(1, &t->alt_tex);
         if (t->pad_tex) glDeleteTextures(1, &t->pad_tex);
         if (t->dcol_tex) glDeleteTextures(1, &t->dcol_tex);
     }
@@ -5729,12 +6031,10 @@ void rescale(u32 s) {
     res_scale = s;
 }
 
-// The automatic step (auto_res_mode above), after each swap. Windows of 3 s: one is slow when 40% of it or more went waiting in the swap
+// Whether the GPU keeps up, for the menu, after each swap. Windows of 3 s: one is slow when 40% of it or more went waiting in the swap
 // and fewer than 92 of 100 VBlanks got a frame (the slow zones' log: 65% and 50 to 67 of 100; the faster ones: 14% at most; a game
-// that holds its own 30 doesn't wait in the swap), and calm under 15%. A slow window takes a step down. A step up comes after
-// `hold` seconds of calm windows since the last change, 60 at first: the GPU's load can't be read while it keeps up, so the step up is a
-// try, and one that is slow again within 30 s doubles `hold` (to 16 minutes at most) so the picture doesn't go back and forth; one that
-// lasts makes it 60 again. Not with vsync = 1 (the swap waits for the display then), nor while the menu is open (2026-12-08).
+// that holds its own 30 doesn't wait in the swap), and calm under 15%. Not with vsync = 1 (the swap waits for the display then), nor
+// while the menu is open (2026-12-08).
 std::atomic<u32> limit_pct{0}, limit_scale{0}, limit_shown{0};  // the verdict: % of the time waiting in the swap (0: not the limit), at which scale, frames per 100 VBlanks
 bool gl_gpu_limited(u32 *pct, u32 *per100) {
     if (!limit_pct.load() || limit_scale.load() != res_scale) return false;
@@ -5757,10 +6057,9 @@ std::atomic<u32> limit_windows[6];
 void gl_limit_windows(u32 out[6]) {
     for (int i = 0; i < 6; i++) out[i] = limit_windows[i].load();
 }
-void auto_scale_step(u64 swap_dt) {
-    static u64 t0, frame0, waited, changed, calm_since, hold = 60;
+void pace_step(u64 swap_dt) {
+    static u64 t0, frame0, waited;
     static u32 shown, swaps0[2], made0;
-    static bool skip, raised;
     const u64 now = now_ns();
     const bool docked = appletGetOperationMode() == AppletOperationMode_Console;
     if (switch_vsync() || menu_is_open || !t0) {  // (the verdict below stays as it was while the menu is open: the menu shows it)
@@ -5785,11 +6084,6 @@ void auto_scale_step(u64 swap_dt) {
     const u32 frames = std::max(sw[0] - swaps0[0], sw[1] - swaps0[1]);
     const bool compiling = made != made0;
     swaps0[0] = sw[0], swaps0[1] = sw[1], made0 = made;
-    if (skip) {  // (the window a change fell in: every target was made again in it)
-        skip = false;
-        calm_since = now;
-        return;
-    }
     // The verdict the menu shows beside the resolution (gl_gpu_limited): the GPU is the limit after two slow windows in a row (6 s of
     // the measure above, not a guess from the game or the scale), and no longer after three that aren't; it holds for the scale it
     // was measured at. The user asked for a warning there and no change of resolution behind their back (2026-12-08).
@@ -5850,22 +6144,123 @@ void auto_scale_step(u64 swap_dt) {
             if (++cpu_ok >= 3 && cpu_limit_kind.exchange(0)) LOG("[gl] the CPU keeps the game's pace again\n");
         }
     }
-    if (!auto_res_mode || (docked && auto_res_mode < 2)) return;
-    const u32 cur = target_scale();
-    if (raised && now - changed >= 30000000000ull) raised = false, hold = 60;  // the step up lasted
-    if (slow && cur > 2) {
-        if (raised) hold = std::min<u64>(hold * 2, 960);
-        auto_drop++, changed = calm_since = now, raised = false, skip = true;
-        LOG("[gl] automatic resolution: %ux -> %ux, the GPU is the limit here (the last 3 s: %u%% of the time waiting in the swap, %u frames "
-            "in %llu VBlanks); back up after %llu calm seconds (auto_res = 0 in sdmc:/3ds-nx/switch.txt: never)\n",
-            cur, cur - 1, pct, n, (unsigned long long)vblanks, (unsigned long long)hold);
-    } else if (auto_drop) {
-        if (!calm) calm_since = now;
-        else if (now - calm_since >= hold * 1000000000ull && now - changed >= hold * 1000000000ull) {
-            auto_drop--, changed = calm_since = now, raised = true, skip = true;
-            LOG("[gl] automatic resolution: %ux -> %ux again, after %llu calm seconds\n", cur, cur + 1, (unsigned long long)hold);
-        }
+}
+
+// The dynamic resolution's scale, after each swap. It goes down where the GPU was busy 94% of the time or more: what a game waits for then,
+// whatever its pace. It goes up again once the next quarter is expected to fit in 86%, for two seconds on end, and as many quarters at once as
+// fit in 70% (a moment's load left the picture coming back for twelve seconds, the GPU at 9%: measured, 2026-12-22); a step up
+// taken back soon after doubles that wait (to a minute at most), so that the picture doesn't come and go. What a scale costs is learned
+// from the changes themselves: only a part of the GPU's time follows the scene's pixels (the other screen, what goes over the scene and
+// the vertices don't), and counting all of it kept the scene small with room to spare (measured, 2026-12-22: 18% less time at half).
+// Only deko3d's renderer says the GPU's time. With the others the wait in the swap stands for it (pace_step), which says that the GPU is
+// late but not how much room it has: a step up there is a try, after a longer wait.
+#ifdef DKGL
+extern "C" unsigned long long dkgl_gpu_time(void);  // (dkgl.cpp) ns the GPU has worked since the start, of the lists it is done with
+extern "C" int dkgl_dyn_test;                       // (dkgl.txt: dyn_test) see dyn_step
+#endif
+std::atomic<u32> dyn_shown_q{0};  // for the menu's thread: what the scenes are drawn at now, in quarters; 0: at the resolution chosen
+u32 gl_dynamic_quarters() { return dyn_shown_q.load(std::memory_order_relaxed); }
+void gl_set_dynamic_res(int mode) { dyn_mode = std::clamp(mode, 0, 2); }
+void dyn_step(u64 swap_dt) {
+    static u64 t0, gpu0, frame0, waited, calm_since, raised_at, hold;
+    static u32 shown, scale0, settle;
+    static double part, frame_before;  // the part of a frame's GPU time at the full scale that follows the scene's pixels; a frame's time before a change
+    static u32 q_before;
+    const u32 full = full_q(), least = std::max(4u, dyn_mode == 2 ? (full + 1) / 2 : (full * 3 + 3) / 4);
+    // (not with the frames in between: those draw a frame again with the targets as they were)
+    const bool on = dyn_mode && least < full && !f60_want.load(std::memory_order_relaxed);
+    if (!on && !dyn_on) return;
+    const u64 now = now_ns();
+    if (on != dyn_on || scale0 != res_scale) {
+        if (!on)
+            for (auto &t : targets) whole(*t);
+        if (on != dyn_on) LOG("[gl] dynamic resolution: %s\n", on ? "on" : "off");
+        dyn_on = on, scale0 = res_scale, dyn_q = full, t0 = 0, calm_since = now, raised_at = 0, hold = 0;
+        part = 0.6, q_before = 0;
+        dyn_shown_q = 0;
+        if (!on) return;
     }
+    dyn_q = std::clamp(dyn_q, least, full);
+#ifdef DKGL
+    const u64 gpu = dkgl_gpu_time();
+    const int test = dkgl_dyn_test;
+#else
+    const u64 gpu = 0;
+    static const int test = getenv("DYN_TEST") ? atoi(getenv("DYN_TEST")) : 0;  // (the PC's bench)
+#endif
+    if (test < 0) {  // (a test) every scale in turn, down and up, one every -test frames
+        static u32 n, at;
+        if (++n >= (u32)-test) {
+            n = 0, at = (at + 1) % (2 * (full - least));
+            dyn_q = full - (at <= full - least ? at : 2 * (full - least) - at);
+            dyn_shown_q = dyn_q == full ? 0 : dyn_q;
+        }
+        return;
+    }
+    if (menu_is_open || !t0) {
+        t0 = now, gpu0 = gpu, frame0 = g_frame, waited = 0, shown = 0, settle = 1;
+        return;
+    }
+    waited += swap_dt, shown++;
+    const u64 wall = now - t0, busy = (gpu - gpu0) * (test > 0 ? (u64)test : 100) / 100;  // (test > 0: as if the GPU took test% of its time)
+    static bool timed;  // (the renderer says the GPU's time)
+    timed |= gpu != 0;
+    if (wall < (timed ? 130000000ull : 1000000000ull)) return;
+    const u64 vblanks = g_frame - frame0;
+    const u32 frames = shown;
+    const u64 wait = waited;
+    t0 = now, gpu0 = gpu, frame0 = g_frame, waited = 0, shown = 0;
+    if (settle) {  // (the frames under way when the scale changed)
+        settle--;
+        return;
+    }
+    if (wall > 1000000000ull * 3) return;  // (something stopped the game: a file, a shader)
+    bool down, room;
+    u32 steps = 1;
+    if (timed) {
+        const double frame = frames ? (double)busy / frames : 0;
+        auto pixels = [&](u32 q) { return (double)(q * q) / (full * full); };
+        if (q_before && frame > 0 && frame_before > 0) {  // (the first reading after a change: what the change gave)
+            const double k = frame / frame_before, d = 1 - pixels(dyn_q) - k * (1 - pixels(q_before));
+            if (d != 0) part += (std::clamp((1 - k) / d, 0.1, 1.0) - part) * 0.4;
+        }
+        q_before = 0;
+        auto cost = [&](u32 q) { return 1 - part + part * pixels(q); };
+        down = busy * 100 >= wall * 94;
+        room = busy * cost(dyn_q + 1) < wall * 0.86 * cost(dyn_q);
+        if (room)
+            while (dyn_q + steps < full && busy * cost(dyn_q + steps + 1) < wall * 0.7 * cost(dyn_q)) steps++;
+        // late already: as many steps as a frame in every VBlank asks for, three at most
+        if (down)
+            while (steps < 3 && dyn_q > least + steps && frame * cost(dyn_q - steps) > 0.9e9 / 60 * cost(dyn_q)) steps++;
+        frame_before = frame;
+    } else {
+        if (switch_vsync()) return;
+        down = wait * 100 >= wall * 40 && (u64)frames * 100 < vblanks * 92;
+        room = wait * 100 < wall * 15;
+    }
+    const u64 base = timed ? 2 : 20, most = timed ? 60 : 300;
+    hold = std::max(hold, base);
+    static u32 told;
+    if (down || !room) calm_since = now;
+    if (raised_at && now - raised_at > 10000000000ull) raised_at = 0, hold = base;  // (the step up lasted)
+    if (down && dyn_q > least) {
+        if (raised_at) hold = std::min(hold * 2, most), raised_at = 0;
+        const u32 was = q_before = dyn_q;
+        dyn_q = std::max(least, dyn_q - std::min(steps, dyn_q));
+        settle = 1;
+        if (told++ < 60)
+            LOG("[gl] dynamic resolution: %.2fx -> %.2fx, the GPU was busy %u%% of the time (%u frames in %llu VBlanks)\n", was / 4.0, dyn_q / 4.0,
+                (unsigned)(busy * 100 / wall), frames, (unsigned long long)vblanks);
+    } else if (room && dyn_q < full && now - calm_since >= hold * 1000000000ull) {
+        const u32 was = q_before = dyn_q;
+        dyn_q = std::min(full, dyn_q + steps);
+        raised_at = calm_since = now, settle = 1;
+        if (told++ < 60)
+            LOG("[gl] dynamic resolution: %.2fx -> %.2fx, the GPU busy %u%% of the time, %u%% of it by the scene's size\n", was / 4.0, dyn_q / 4.0,
+                (unsigned)(busy * 100 / wall), (unsigned)(part * 100));
+    }
+    dyn_shown_q = dyn_q == full ? 0 : dyn_q;
 }
 
 // The screens into the window, from the frontend's GPU thread. rects: which screen (0 top, 1 bottom) and where it goes, in a 1280x720
@@ -6124,7 +6519,8 @@ void gl_present(const kernel::FramebufferInfo *fb, const int (*rects)[7], int nr
     eglSwapBuffers(egl_display, egl_surface);
     const u64 swap_dt = now_ns() - swap_t0;
     swap_ns += swap_dt;
-    auto_scale_step(swap_dt);
+    pace_step(swap_dt);
+    dyn_step(swap_dt);
     // a state the uber shader stands in for gets its own, one a frame: the uber shader is far slower to draw with on this GPU (log,
     // 2026-11-21: 25% of the draws with it, 5 to 8 fps in a town and the title screen; 30 once the 40 waiting were compiled)
     {  // shader_wait: the method chosen in the menu since the last frame (the compile thread, if this is the first), and method 4's wait
@@ -6138,6 +6534,9 @@ void gl_present(const kernel::FramebufferInfo *fb, const int (*rects)[7], int nr
         wait_budget_ns = wm == 4 ? (u64)wait_ms.load() * 1000000 : 0;
     }
     if (!compile_pending()) preload_step();  // (one shader a frame at most, the game's own first)
+#ifdef DKGL
+    if (preload.empty() && fs_pending.empty() && vs_pending.empty()) lean_step();
+#endif
     if (reset_wanted.exchange(false)) reset_caches();
     if (const int c = clamp_wanted.exchange(-1); c >= 0) {
 #ifndef GL_DEPTH_CLAMP

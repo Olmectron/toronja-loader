@@ -165,6 +165,7 @@ void set_option(const char *key, const char *val, Saved &s, Options &o) {
     else if (!strcmp(key, "start_view")) { if (v == 0 || v == 1) o.start_view = v; }
     else if (!strcmp(key, "fps60")) { if (fps60_mode(v)) o.fps60 = v; }
     else if (!strcmp(key, "fsr")) { if (v >= 0 && v <= 3) o.fsr = v; }
+    else if (!strcmp(key, "dynamic_res")) { if (v >= 0 && v <= 2) o.dyn_res = v; }
     else if (!strcmp(key, "cheats")) o.cheats = v != 0;
 }
 // "--set key=value" (nx2-flow's options for the game): over what the game's file says, for this start. The file keeps what it said
@@ -288,6 +289,8 @@ void write_saved(const char *game, const Saved &s, const Options &o) {
                    "# 2: and the frames a 60 fps game misses are filled the same way; 3 (Switch 2): up to 120 a second where the screen has them\n"
                    "fps60 = %d\n", o.fps60);
         fprintf(f, "# the screens enlarged by FSR 1: 0 off, 1 on, 2 on and sharper, 3 the lighter one\nfsr = %d\n", o.fsr);
+        fprintf(f, "# dynamic resolution: where the GPU can't keep up, the top screen's scene is drawn at less than the resolution above, down\n"
+                   "# to 75%% of it (1) or 50%% (2); 0 never\ndynamic_res = %d\n", o.dyn_res);
         fprintf(f, "# 0: none of the game's cheats is done (sdmc:/3ds-nx/cheats/<title id>.txt)\ncheats = %d\n", (int)o.cheats);
         if (o.language_known)
             fprintf(f, "# the game's language: -1 the console's; 0 Japanese, 1 English, 2 French, 3 German, 4 Italian, 5 Spanish, 6 Chinese\n"
@@ -296,7 +299,7 @@ void write_saved(const char *game, const Saved &s, const Options &o) {
         not_asked(game);
     }
 }
-enum Row { R_RENDERER, R_SLOT, R_RES_HANDHELD, R_RES_DOCKED, R_LAYOUT, R_FPS, R_LANGUAGE, R_NEW3DS, R_LOADS, R_SECOND_CORE, R_VIEW, R_SHOW, R_FPS60, R_FSR, R_CHEATS, R_SHOW_RES, R_SHOW_STATS, R_COUNT };
+enum Row { R_RENDERER, R_SLOT, R_RES_HANDHELD, R_RES_DOCKED, R_LAYOUT, R_FPS, R_LANGUAGE, R_NEW3DS, R_LOADS, R_SECOND_CORE, R_VIEW, R_SHOW, R_FPS60, R_FSR, R_CHEATS, R_SHOW_RES, R_SHOW_STATS, R_DYN_RES, R_COUNT };
 const char *k_languages[] = {"Japanese", "English", "French", "German", "Italian", "Spanish", "Chinese (simplified)",
                              "Korean", "Dutch", "Portuguese", "Russian", "Chinese (traditional)"};
 // what the game is told with no choice of the player's (services/languages.h's pick_language): the console's, if the game has it;
@@ -868,20 +871,26 @@ Result run(const char *game, const char *game_dir, Options &o, int argc, char **
 
     // The screen: the GPU's where this build has it (banner_dk.cpp: the banner at the display's sixty frames a second), the display's
     // plain framebuffer otherwise, everything drawn by this program. A start that ended while the GPU's screen was being set up leaves
-    // its mark on the card, and the next ones use the plain one.
+    // its mark on the card: this build and how many times in a row. After two, this build uses the plain one; another build tries again
+    // (one end, whatever it came from, left a card with the plain screen for good: 48 ms a frame on a Switch 1's CPU).
     static const char *const k_trying = "sdmc:/3ds-nx/launch/start-screen-gpu.trying";
     Framebuffer fb;
     bool gpu = false;
     u32 gpu_frames = 0;
     std::vector<u32> gpu_canvas;
     if (nx_banner_dk_open) {
+        char build[32] = {};
+        int ended = 0;
         if (FILE *f = fopen(k_trying, "rb")) {
+            if (fscanf(f, "%31[^\n]\n%d", build, &ended) != 2 || strcmp(build, __DATE__ " " __TIME__)) ended = 0;
             fclose(f);
-            LOG("[launch] the start screen's GPU drawing did not get through its first frames the last time (%s is there): drawn in software\n", k_trying);
+        }
+        if (ended >= 2) {
+            LOG("[launch] the start screen's GPU drawing did not get through its first frames twice (%s says so): drawn in software\n", k_trying);
         } else {
             mkdir("sdmc:/3ds-nx", 0777);
             mkdir("sdmc:/3ds-nx/launch", 0777);
-            if (FILE *m = fopen(k_trying, "wb")) fclose(m);
+            if (FILE *m = fopen(k_trying, "wb")) fprintf(m, "%s\n%d\n", __DATE__ " " __TIME__, ended + 1), fclose(m);
             gpu = nx_banner_dk_open(nwindowGetDefault());
             if (!gpu) remove(k_trying);
         }
@@ -901,7 +910,7 @@ Result run(const char *game, const char *game_dir, Options &o, int argc, char **
     };
     const std::vector<Section> sections = {
         {"General", {R_SLOT, R_LANGUAGE, R_FPS, R_SHOW_RES, R_SHOW_STATS, R_LOADS, R_SECOND_CORE, R_CHEATS}},
-        {"Graphics", {R_RENDERER, R_RES_HANDHELD, R_RES_DOCKED, R_LAYOUT, R_FSR, R_FPS60}},
+        {"Graphics", {R_RENDERER, R_RES_HANDHELD, R_RES_DOCKED, R_DYN_RES, R_LAYOUT, R_FSR, R_FPS60}},
         {"Controls", {R_NEW3DS}},
         {"Start screen", {R_VIEW, R_SHOW}},
     };
@@ -909,7 +918,7 @@ Result run(const char *game, const char *game_dir, Options &o, int argc, char **
     int section = 0, item = 0;  // section == n_sections: the start button
     bool in_rows = false;       // the rows on the right have the cursor (else the sections)
     static const char *k_label[R_COUNT] = {"Renderer", "Save slot", "Resolution (handheld)", "Resolution (docked)", "Screen layout", "Show FPS",
-                                          "Game language", "New 3DS mode", "Loads", "Second core", "This screen shows", "Show this screen", "Frames in between", "FSR 1 upscaling", "Cheats", "Show resolution", "Show clocks and load"};
+                                          "Game language", "New 3DS mode", "Loads", "Second core", "This screen shows", "Show this screen", "Frames in between", "FSR 1 upscaling", "Cheats", "Show resolution", "Show clocks and load", "Dynamic resolution"};
     auto change = [&](int row, int step) {
         switch (row) {
         case R_RENDERER:
@@ -924,6 +933,7 @@ Result run(const char *game, const char *game_dir, Options &o, int argc, char **
         case R_SHOW_STATS: o.show_stats = !o.show_stats; break;
         case R_FPS60: o.fps60 = fps60_step(o.fps60, step); break;
         case R_FSR: o.fsr = fsr_step(o.fsr, step); break;
+        case R_DYN_RES: o.dyn_res = (o.dyn_res + step + 3) % 3; break;
         case R_CHEATS: o.cheats = !o.cheats; break;
         case R_SLOT: o.save_slot = (o.save_slot - 1 + step + 9) % 9 + 1; break;
         case R_LANGUAGE: {  // the console's, then each the game has, in turn (the game is told it as it starts: at once)
@@ -959,6 +969,7 @@ Result run(const char *game, const char *game_dir, Options &o, int argc, char **
         case R_SHOW_STATS: snprintf(v, size, "%s", o.show_stats ? "On" : "Off"); break;
         case R_FPS60: snprintf(v, size, "< %s >", fps60_name(o.fps60)); break;
         case R_FSR: snprintf(v, size, "< %s >", fsr_name(o.fsr)); break;
+        case R_DYN_RES: snprintf(v, size, "< %s >", dyn_res_name(o.dyn_res)); break;
         case R_CHEATS: snprintf(v, size, "%s", o.cheats ? "On" : "Off"); break;
         case R_SLOT:
             snprintf(v, size, "< %d >", o.save_slot);
@@ -995,6 +1006,7 @@ Result run(const char *game, const char *game_dir, Options &o, int argc, char **
         case R_SHOW_STATS: return "The CPU's, the GPU's and the memory's clocks, and how busy each is, under the frame rate.";
         case R_FPS60: return fps60_about(o.fps60);
         case R_FSR: return fsr_about(o.fsr);
+        case R_DYN_RES: return dyn_res_about(o.dyn_res);
         case R_CHEATS:
             return "Off: none of the game's cheats is done. Each is turned on in the game's menu (+ and -), under Cheats.";
         case R_SLOT:
@@ -1198,6 +1210,7 @@ Options defaults() {
     o.start_view = default_start_view ? 1 : 0;
     o.fps60 = fps60_mode(default_fps60) ? default_fps60 : 0;
     o.fsr = default_fsr >= 0 && default_fsr <= 3 ? default_fsr : 0;
+    o.dyn_res = 0;
     o.cheats = true;
     return o;
 }
