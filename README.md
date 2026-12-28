@@ -21,6 +21,9 @@ There is also a program [for Windows](docs/wiki/Windows.md), **experimental**, f
 
 The whole of it, with the optional files from your 3DS: **[Get started](docs/wiki/Get-started.md)**. On a PC: **[On Windows](docs/wiki/Windows.md)** (experimental).
 
+The zip also has, in the same folder, **Toronja Link**, which shows a game on another console and plays it from there ([source](https://github.com/Olmectron/toronja/tree/link-touch/tools/gameshare/receiver-nx)), and **Toronja Transfer**,
+which sends large files from a PC to the card over the network ([source](https://github.com/Olmectron/toronja/tree/main/tools/transfer-nx)).
+
 **To update**, copy the new `switch` folder over the old one: games, saves and settings stay. To play with others, all the consoles need the same version.
 
 ## What each console's games have

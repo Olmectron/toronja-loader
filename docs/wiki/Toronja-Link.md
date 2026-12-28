@@ -1,6 +1,6 @@
 # The game on another console, with Toronja Link
 
-**[Toronja Link](https://github.com/Olmectron/toronja/releases)** is a small program for another Switch. That console shows the game that this one is playing, with its
+**Toronja Link** ([source](https://github.com/Olmectron/toronja/tree/link-touch/tools/gameshare/receiver-nx)) is a small program for another Switch, in the same zip as Toronja Loader. That console shows the game that this one is playing, with its
 sound, and plays it with its own buttons, sticks and touch screen: from another room, or with the bottom screen in the hands while the top one is on the television.
 
 For **3DS and DS games**. Nothing of the game is needed on the other console.
