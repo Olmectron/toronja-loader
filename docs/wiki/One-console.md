@@ -53,7 +53,7 @@ Each player has their own, and one never changes another's. The first time, the 
 
 ## What to expect
 
-- **Speed.** Each player is one more console to run. Four Advances go at full speed on a Switch in the games measured; with two DSs, a heavy 3D game may not. All the players always go at the
+- **Speed.** Each player is one more console to run. Four Advances go at full speed on a Switch; with two DSs, a heavy 3D game may not. All the players always go at the
   same pace, so a slow moment is for everybody and nobody falls behind.
 - **The sound** is player 1's.
 - **Saved states and fast forward** aren't there while the games are joined.

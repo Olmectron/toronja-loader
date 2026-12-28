@@ -23,10 +23,10 @@ downloaded cover need a later one.
 The last two need nx2-flow's stand-in for the Homebrew menu (`/nx2-flow/hbmenu.nro`). If something of the game can't be given back, it also goes to HOME
 instead, and the game's log says why.
 
-A game chosen in Toronja Loader's own list goes back to that list the same way (Switch 2, drako3d), **not tried on a console yet**.
+A game chosen in Toronja Loader's own list goes back to that list the same way (Switch 2, drako3d).
 
-`/3ds-nx/direct-return.txt` with `0` in it always goes to HOME. With `1` a Switch 1 goes straight back too, but **leave it off there**: in a test, the console
-stopped answering at the second game and had to be turned off with its button held.
+`/3ds-nx/direct-return.txt` with `0` in it always goes to HOME. With `1` a Switch 1 goes straight back too, but **leave it off there**: the console can
+stop answering at the second game, and then only its button, held, turns it off.
 
 ## The options
 

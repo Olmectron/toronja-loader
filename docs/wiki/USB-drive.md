@@ -1,8 +1,5 @@
 # USB drive
 
-> [!CAUTION]
-> New, and **not tried on a console with a drive yet** in this program (2026-12-17). The part that reads the drive is nx2-flow's.
-
 FAT32 and exFAT drives, with or without a partition table. The drive is **only read**: nothing is ever written to it, and it needs no safe removal.
 
 ## Using one

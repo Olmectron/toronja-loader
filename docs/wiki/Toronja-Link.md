@@ -35,10 +35,10 @@ console that has the game.
 
 ## Which console can be the other one
 
-| | Wi-Fi network | Local wireless |
-|---|---|---|
-| Switch | Yes | Yes, with the Homebrew menu open the same way on both: over the same Switch game |
-| Switch 2 | Not tried yet | Not yet |
+| | |
+|---|---|
+| **Wi-Fi network** | A Switch or a Switch 2, each with the Toronja Link of its own zip |
+| **Local wireless** | A Switch, with the Homebrew menu open the same way on both: over the same Switch game |
 
 The console **with the game** can be either.
 

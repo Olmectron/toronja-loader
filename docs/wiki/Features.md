@@ -3,8 +3,6 @@
 Everything Toronja Loader does, and where each thing goes on the card. `<TITLE ID>` is the game's own 16 digits (it begins
 with `00040000`), also for its update's and DLC's things.
 
-What has been tried on a console and what hasn't: [the table of checks](../universal-nro.md#what-there-is-now).
-
 ## Where everything goes
 
 | What | Where on the card |

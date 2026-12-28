@@ -1,7 +1,7 @@
 # On Windows
 
 > [!WARNING]
-> **Experimental.** The Windows program is much newer than the consoles' and has been used far less: expect games that fail, look wrong or run slowly.
+> **Experimental.** The Windows program is much newer than the consoles': expect games that fail, look wrong or run slowly.
 > Keep a copy of your saves. The Switch and the Switch 2 are still what Toronja Loader is made for.
 
 The same list, the same menus and the same way of running **3DS** and **DS** games, in a window. The Game Boys' games are only in the consoles'

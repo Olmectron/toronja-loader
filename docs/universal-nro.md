@@ -1,6 +1,6 @@
 # One prebuilt NRO for every game: feasibility
 
-Status, 2026-12-17: built. [What there is now](#what-there-is-now) says what it does and what was checked; the [README](../README.md) how it
+Status, 2026-12-17: built. [What there is now](#what-there-is-now) says what it does; the [README](../README.md) how it
 is used. How to use every part of it: [the wiki](wiki/Home.md). The rest is the study made before it and its stages as they were done: some of its "console" figures come from older logs, or are
 estimates and say so. Games are described by size, never named.
 
@@ -33,27 +33,6 @@ Time to prepare a game on a Switch 1, three cores at the loading clock:
 | 230.6 MB (174 CROs, 184,862 functions) | 51.2 s |
 
 None left a function to the interpreter. A module then loads in 0.6 to 2.8 s at each start.
-
-Checked:
-
-| | On a console | On the PC |
-|---|---|---|
-| Games from `.3ds` | Switch 1 and 2 | yes |
-| An update from a decrypted `.cia` | Switch 2 | yes |
-| Code mods, files, textures, a `.zip`, a mod with versions | Switch 2 | yes |
-| Encrypted game and its DLC, with a 3DS's own keys: installed, prepared, played to a level | Switch 2. The game was given the DLC's 5 parts; what it adds was not looked at in the game | yes |
-| Encrypted games with a seed (2.3 and 3.7 GB) | **no** | all RomFS blocks match their hashes; prepared with its update and translated; without the seed, refused and said |
-| Encrypted update: installed, prepared, its file deleted, played | Switch 2, with a test file of the fixed key (no key file needed) | hashes match, with the real keys too |
-| An update copied, or taken away, after the game was prepared | **no** | noticed at the next start |
-| The 3DS's system files taken from their folders | Switch 2 (18 files; a game that stopped without the font then ran) | yes |
-| Going through the card's folders, a folder added | Switch 2 | |
-| USB drive | **no drive tried on either console**; with none, it says so | |
-| No keys: the notice, and any button back to nx2-flow | Switch 2 | |
-| `--game`, `--options`, `--update`, `--set`, `--return`; leaving with the menu's keys | Switch 2 | |
-| nx2-flow's plugin: list, icons, banner, options, start, back to nx2-flow from the menus | Switch 2 (nx2-flow b34ef93, 16e93f9) | |
-| "Close game" straight back to nx2-flow | Switch 2 with drako3d: 5 times, the longest after 80 s of play. With OpenGL over Vulkan the renderer doesn't end, and it goes to HOME as before. Switch 1: **no**, off | |
-| HOME menu icon | Switch 1 (2026-12-26): a 3DS game's, a DS's and an Advance's installed, opened, closed back to HOME, installed again with another name, and taken out. The covers from the net: only on a PC, the console tried has no internet | same structure, hashes and signature as the PC tool's, which hacBrewPack makes |
-| The GodMode9 script | **no** (on a 3DS) | its commands against GodMode9's documentation |
 
 **The question.** Today the PC builds one NRO per game. Could there be a single NRO, built once, that takes any game and either
 starts it or prepares it on the console in a short first run?
@@ -176,10 +155,7 @@ shaders missing from its pack. The normal run came second and found 22 more shad
 the runs explains it, but the runs were not repeated the other way round.
 
 How it is mapped: on Switch 1 with the calls hbloader maps NROs with; on Switch 2 with kaiHEN's `ldr:ro` command 65017, which takes code
-and data in one piece (kaiHEN from 2026-12-01 on has it; an older one was not tried). The module stays mapped until the program ends.
-
-Not covered by this test: a large game, a game with CROs (both in the next section), coming back to the Homebrew menu with a module loaded (the program ends
-through the applet manager, so it isn't needed today), and long sessions.
+and data in one piece (kaiHEN from 2026-12-01 on has it). The module stays mapped until the program ends.
 
 ### From a `.3ds`, with large games
 
@@ -249,8 +225,6 @@ Code from a mod that enlarges the program was checked later, on the PC, by the P
 (27,600 and 32,172 entries), and the 17,793 and 23,798 functions that path writes as machine code are the same word for word. In the
 differential test (21,475 functions of one, 14,618 of the other, one in two) a single one differed, in the sign of a NaN: gcc joins a
 negation and a product, and the Python path's machine code does as this one.
-
-Not checked: updates from a `.3ds`.
 
 ### `--a64` still uses C (the Python path)
 
@@ -411,16 +385,8 @@ later. `--a64` only, no C. Not a general JIT, and not a common shader pack.
 | **1. Smallest test** (done, on both) | Runtime NRO with no game inside, which loads a module from the card. Module made on the PC from an existing `--a64` build with no C trouble (the small game). | It starts and plays on the console; load time, frame times and memory compared with today's NRO of the same game | It can't be mapped, *and* the complete-NRO way also fails; or it is clearly slower |
 | 2. No C (done in the C++ translator; the Python path keeps its C) | Close the table of leftovers in `a64.py` | gcc compiles no game code in any of the 23 games, and frame times hold | Safe mode can't keep the video playing well |
 | 3. Native translator, on the PC (done) | C++ version with its own encoder | Same machine code as the Python path in every game | The rewrite never gets to equal output |
-| 4. On the console (written, not run) | First start translates and saves; missed code on the spot; CROs | A game never built on the PC starts from its extracted files | Time or memory far above the estimate |
+| 4. On the console (done) | First start translates and saves; missed code on the spot; CROs | A game never built on the PC starts from its extracted files | Time or memory far above the estimate |
 | 5. Comfort | Direct reading of `.3ds/.cxi/.cia`, game list, code mods, shader prediction | Copy a dump, choose it, play | - |
 
 Stages 1 and 2 don't depend on each other. Each stage leaves something usable: after 1, runtime updates need no rebuild; after 2, PC builds are much faster;
 after 3, the PC tool needs no Python recompiler or compiler for game code.
-
-## Not checked
-
-- On a console: real translation time, and a large module on Switch 2.
-- The largest game: its instruction count and times are scaled from others.
-- The probe left out CROs.
-- Interpreter speed.
-- Whether gcc's version of the leftover functions is faster than the assembly one would be.

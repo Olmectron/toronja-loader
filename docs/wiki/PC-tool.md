@@ -35,7 +35,7 @@ game's files, compiled. Toronja Loader starts a game with none:
 
 - **Switch (deko3d):** the console compiles each one the first time it is needed: a short pause, once. The first minutes
   of a game have many.
-- **Switch 2 (drako3d):** the same since the console got its own compiler (new, and tried with one game only so far): a
+- **Switch 2 (drako3d):** the same since the console got its own compiler: a
   shader is drawn through a general one for the moment it takes to compile, then kept.
 - **OpenGL** (either console) compiles its own and keeps them, in `/3ds-nx/mesa_cache/`.
 

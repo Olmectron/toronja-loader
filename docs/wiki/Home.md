@@ -53,7 +53,7 @@ It is made for the Switch and the Switch 2. There is an **experimental** program
 | [With the PC tool](PC-tool.md) | What 3ds-nx's tool adds: shaders made ahead, layouts with the mouse, saves |
 | [Settings](Settings.md) | Where they are kept, and the arguments other programs can give |
 
-What has been tried on a console, and what hasn't: [the table of checks](../universal-nro.md#what-there-is-now).
+How the program is made: [its design](../universal-nro.md).
 
 ## The shortest way
 
