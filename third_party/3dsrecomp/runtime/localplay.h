@@ -55,4 +55,12 @@ void leave();
 // A datagram to an address on the network (any thread). Lost ones are lost.
 bool send(uint32_t to, const uint8_t *data, size_t size);
 
+// For the frontend, any thread: how many times the game began to look for others or to wait for them (again after half a minute of
+// neither), and what to tell the player then, for some seconds. Two consoles that go different ways never find each other, and nothing
+// else would say why.
+int began();
+const char *began_words();
+inline constexpr const char *BY_WIRELESS = "Starting multiplayer over local wireless (LDN)", *BY_NETWORK = "Starting multiplayer over the local network",
+                            *NO_WIRELESS = "Local wireless (LDN) can't be used: is flight mode on?";
+
 }  // namespace localplay

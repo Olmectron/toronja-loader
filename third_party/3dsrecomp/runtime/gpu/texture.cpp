@@ -4,6 +4,7 @@
 
 #include "gpu/pica.h"
 #include "gpu/texpack.h"
+#include "trace.h"
 
 namespace gpu {
 
@@ -105,12 +106,129 @@ static inline u32 decode_texel(const u8 *tile, u32 x, u32 y, u32 fmt) {
     }
 }
 
+// A whole 8x8 tile at a time, `down` pixels from one of its rows to the next in out (negative: ours go up). The textures of a place the
+// player walks into come thirty at once, and with each pixel decoded for itself a 256x256 one of ETC1 took 3 ms: a picture or two lost
+// at the edge of every place (2026-12-28). Here an ETC1 block makes its eight colours once and its pixels choose among them, four at a
+// time, and the other formats go a row at a time.
+#if defined(__GNUC__) && !defined(__clang__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+typedef u8 v16b __attribute__((vector_size(16)));
+typedef u8 v8b __attribute__((vector_size(8)));
+typedef s16 v8h __attribute__((vector_size(16)));
+typedef u32 v4w __attribute__((vector_size(16)));
+typedef u16 v4h __attribute__((vector_size(8)));
+typedef u16 v8u __attribute__((vector_size(16)));
+static void decode_etc1_block(u64 blk, u64 alpha, u32 *out, ptrdiff_t down) {
+#define M(a, b) {a, a, a, 0, b, b, b, 0}
+    static const v8h mod[8] = {M(2, 8), M(5, 17), M(9, 29), M(13, 42), M(18, 60), M(24, 80), M(33, 106), M(47, 183)};
+#undef M
+    const u32 hi = (u32)(blk >> 32);
+    s16 c[2][3];
+    if (hi & 2) {
+        const int r = (int)(hi >> 27), g = (int)(hi >> 19 & 31), b = (int)(hi >> 11 & 31);
+        c[0][0] = (s16)c5((u32)r), c[0][1] = (s16)c5((u32)g), c[0][2] = (s16)c5((u32)b);
+        c[1][0] = (s16)c5((u32)(r + sbits(hi, 24, 3)) & 31), c[1][1] = (s16)c5((u32)(g + sbits(hi, 16, 3)) & 31);
+        c[1][2] = (s16)c5((u32)(b + sbits(hi, 8, 3)) & 31);
+    } else {
+        for (int k = 0; k < 3; k++) c[0][k] = (s16)c4(hi >> (28 - 8 * k) & 15), c[1][k] = (s16)c4(hi >> (24 - 8 * k) & 15);
+    }
+    v16b colour[2];  // of each half, by the texel's two bits: the sign, then which of the two
+    for (int h = 0; h < 2; h++) {
+        const v8h base = {c[h][0], c[h][1], c[h][2], 0, c[h][0], c[h][1], c[h][2], 0}, m = mod[h ? hi >> 2 & 7 : hi >> 5 & 7];
+        const v8h most = {255, 255, 255, 255, 255, 255, 255, 255}, none = {};
+        v8h more = base + m, less = base - m;
+        more = more > most ? most : more, less = less < none ? none : less;
+        const v8b lo = __builtin_convertvector(more, v8b), up = __builtin_convertvector(less, v8b);
+        memcpy((u8 *)&colour[h], &lo, 8), memcpy((u8 *)&colour[h] + 8, &up, 8);
+    }
+    const u32 half = (hi & 1) ? 0 : 0x10101010;
+    const v4w bits = v4w{} + (u32)blk, bytes = v4w{} + 0x03020100u, one = v4w{} + 0x04040404u, sign = v4w{} + 0x08080808u;
+    v4w which = {1, 1 << 4, 1 << 8, 1 << 12};
+    for (u32 y = 0; y < 4; y++, out += down, which <<= 1, alpha >>= 4) {
+        const v4w side = (hi & 1) ? v4w{} + (y >> 1) * 0x10101010u : v4w{0, 0, half, half};
+        const v4w at = bytes + ((v4w)((bits & which) != 0) & one) + ((v4w)((bits & (which << 16)) != 0) & sign) + side;
+        const u64 a = (alpha & 0x000f000f000f000full) * 0x11;
+        v4h a4;
+        memcpy(&a4, &a, 8);
+        const v4w px = (v4w)__builtin_shuffle(colour[0], colour[1], (v16b)at) | __builtin_convertvector(a4, v4w) << 24;
+        memcpy(out, &px, 16);
+    }
+}
+// eight pixels of a row, their channels apart
+static inline void put_row(u32 *out, v8u r, v8u g, v8u b, v8u a) {
+    const v8u rg = r | g << 8, ba = b | a << 8;
+    const v8u left = __builtin_shuffle(rg, ba, (v8u){0, 8, 1, 9, 2, 10, 3, 11}), right = __builtin_shuffle(rg, ba, (v8u){4, 12, 5, 13, 6, 14, 7, 15});
+    memcpy(out, &left, 16), memcpy(out + 4, &right, 16);
+}
+template <u32 F>
+static inline void decode_row_16(const u8 *p, u32 *out) {  // its pairs of pixels, 4 and 16 pixels apart in memory
+    u32 k[4];
+    for (int i = 0; i < 4; i++) memcpy(&k[i], p + 8 * (i & 1) + 32 * (i >> 1), 4);
+    const v8u v = (v8u)(v4w{k[0], k[1], k[2], k[3]}), full = v8u{} + 255;
+    const auto w4 = [](v8u c) { return c << 4 | c; };
+    const auto w5 = [](v8u c) { return c << 3 | c >> 2; };
+    if constexpr (F == 2) put_row(out, w5(v >> 11), w5(v >> 6 & 31), w5(v >> 1 & 31), (v & 1) * 255);
+    else if constexpr (F == 3) put_row(out, w5(v >> 11), (v >> 5 & 63) << 2 | (v >> 9 & 3), w5(v & 31), full);
+    else if constexpr (F == 4) put_row(out, w4(v >> 12), w4(v >> 8 & 15), w4(v >> 4 & 15), w4(v & 15));
+    else if constexpr (F == 5) put_row(out, v >> 8, v >> 8, v >> 8, v & 255);
+    else put_row(out, v >> 8, v & 255, v8u{}, full);
+}
+template <u32 F>
+static inline void decode_row_8(const u8 *p, u32 *out) {
+    u16 k[4];
+    for (int i = 0; i < 4; i++) memcpy(&k[i], p + 4 * (i & 1) + 16 * (i >> 1), 2);
+    const v8u v = __builtin_convertvector((v8b)(v4h{k[0], k[1], k[2], k[3]}), v8u), full = v8u{} + 255, none = {};
+    if constexpr (F == 7) put_row(out, v, v, v, full);
+    else if constexpr (F == 8) put_row(out, none, none, none, v);
+    else if constexpr (F == 9) put_row(out, (v >> 4) * 17, (v >> 4) * 17, (v >> 4) * 17, (v & 15) * 17);
+    else if constexpr (F == 10) put_row(out, v * 17, v * 17, v * 17, full);
+    else put_row(out, none, none, none, v * 17);
+}
+#define FAST_ROWS 1
+#else
+static void decode_etc1_block(u64 blk, u64 alpha, u32 *out, ptrdiff_t down) {
+    for (u32 y = 0; y < 4; y++, out += down)
+        for (u32 x = 0; x < 4; x++) out[x] = (decode_etc1_texel(blk, x, y) & 0xffffff) | c4((u32)(alpha >> (4 * (4 * x + y))) & 15) << 24;
+}
+#endif
+template <u32 F>
+static void decode_tile(const u8 *tile, u32 *out, ptrdiff_t down) {
+    static constexpr u8 row[8] = {0, 2, 8, 10, 32, 34, 40, 42};  // (morton8's of x 0: its x's go 0 1 4 5 16 17 20 21 from there)
+    if constexpr (F == 12 || F == 13) {
+        for (u32 sub = 0; sub < 4; sub++) {
+            u64 alpha = ~0ull, blk;
+            if (F == 13) memcpy(&alpha, tile, 8), alpha = le64(alpha), tile += 8;
+            memcpy(&blk, tile, 8);
+            tile += 8;
+            decode_etc1_block(le64(blk), alpha, out + (sub & 1) * 4 + (ptrdiff_t)(sub >> 1) * 4 * down, down);
+        }
+#ifdef FAST_ROWS
+    } else if constexpr (F >= 2 && F <= 6) {
+        for (u32 y = 0; y < 8; y++, out += down) decode_row_16<F>(tile + 2 * row[y], out);
+    } else if constexpr (F >= 7 && F <= 11) {
+        u8 each[64];
+        if (F >= 10) {
+            for (u32 k = 0; k < 32; k++) each[2 * k] = tile[k] & 15, each[2 * k + 1] = tile[k] >> 4;
+            tile = each;
+        }
+        for (u32 y = 0; y < 8; y++, out += down) decode_row_8<F>(tile + row[y], out);
+#endif
+    } else {
+        for (u32 y = 0; y < 8; y++, out += down)
+            for (u32 x = 0; x < 8; x++) out[x] = decode_texel(tile, x, y, F);
+    }
+}
+using TileDecoder = void (*)(const u8 *, u32 *, ptrdiff_t);
+static const TileDecoder tile_decoders[16] = {decode_tile<0>, decode_tile<1>, decode_tile<2>,  decode_tile<3>,  decode_tile<4>,  decode_tile<5>,
+                                              decode_tile<6>, decode_tile<7>, decode_tile<8>,  decode_tile<9>,  decode_tile<10>, decode_tile<11>,
+                                              decode_tile<12>, decode_tile<13>, decode_tile<14>, decode_tile<15>};
+
 // was: the bytes the picture in out was decoded from, or null. With it, only the 8x8 tiles whose bytes differ are decoded.
 // Returns how many tiles were. They are copied there first and decoded from the copy: the game's CPU may be writing the texture meanwhile (a
 // video's next picture), and a tile decoded before what `was` kept of it stayed wrong until it changed again, a strip of the last scene.
 static u32 decode_tiles(const u8 *src, u8 *was, u32 w, u32 h, u32 fmt, u32 *out, std::vector<u16> *rows = nullptr) {
     const u32 tile_bytes = 64 * fmt_bits[fmt & 15] / 8;
     const u32 tw = w / 8, th = h / 8;
+    const TileDecoder decode = tile_decoders[fmt & 15];
     u32 done = 0;
     for (u32 ty = 0; ty < th; ty++) {
         for (u32 tx = 0; tx < tw; tx++) {
@@ -123,10 +241,7 @@ static u32 decode_tiles(const u8 *src, u8 *was, u32 w, u32 h, u32 fmt, u32 *out,
             }
             done++;
             if (rows && (rows->empty() || rows->back() != ty)) rows->push_back((u16)ty);
-            for (u32 y = 0; y < 8; y++) {
-                u32 *row = out + (h - 1 - (ty * 8 + y)) * w + tx * 8;
-                for (u32 x = 0; x < 8; x++) row[x] = decode_texel(tile, x, y, fmt);
-            }
+            decode(tile, out + (size_t)(h - 1 - ty * 8) * w + tx * 8, -(ptrdiff_t)w);
         }
     }
     return done;
@@ -283,6 +398,7 @@ const TexEntry *texcache_get(u32 addr, u32 w, u32 h, u32 fmt, u32 levels) {
         e.decodes++;
         e.hash = hv;
         g_tex_decode_ms += now_ms() - t0;
+        if (trace::on.load(std::memory_order_relaxed)) trace::add(trace::TEXTURE, 0, e.size, trace::now() - (u64)((now_ms() - t0) * 1e6), trace::now());
         g_tex_decodes++;
         {
             static u32 lines;

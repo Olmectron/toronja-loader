@@ -586,11 +586,12 @@ inline void write_reg(u32 id, u32 value, u32 mask) {
         if (id != R::LUT_INDEX && id != R::FOG_LUT_OFFSET && id != R::PT_LUT_CONFIG && !(id > R::TEX_CONFIG && id <= R::TEX2_TYPE)) g.ds_hash ^= lut_mix(id, was) ^ lut_mix(id, g.regs[id]);
     }
 #else
+    // Only what a draw state is made of, and only when it changes: the vertex arrays, the shader units and the draws themselves (0x200 up)
+    // aren't in it, and games send much of the rest again as it was. Every draw had its state made anew before (2026-12-27)
     if (special[id]) {
-        // data streams don't affect the draw state
-        if (!(id >= R::FIXATTR_DATA && id < R::FIXATTR_DATA + 3)) g.regs_version++;
+        if (id < 0x200) g.regs_version++;
         handle_special(id, value);
-    } else {
+    } else if (id < 0x200 && g.regs[id] != was) {
         g.regs_version++;
     }
 #endif
@@ -612,11 +613,7 @@ void write_run(u32 kind, u32 id, u32 first, const u32 *extra, u32 count) {
     default: each([](u32 v) { light_table_word(v); }); break;
     }
     g.regs[id] = le32(extra[count - 1]);
-#ifdef __WIIU__
     if (id < 0x200) g.regs_version += count + 1;
-#else
-    g.regs_version += count + 1;
-#endif
 }
 
 #ifndef __WIIU__

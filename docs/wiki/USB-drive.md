@@ -7,7 +7,7 @@ FAT32 and exFAT drives, with or without a partition table. The drive is **only r
 
 ## Using one
 
-In the list: **−  Folders**, **USB drive**. Choose a game, or press **Y** in a folder to have its games always listed. That folder is kept in
+In the list: **−  Files**, **USB drive**. Choose a game, or press **Y** in a folder to have its games always listed. That folder is kept in
 `/3ds-nx/folders.txt` as `usb:/...`, and from then on the drive is read when the list opens. While no folder of a drive is named, no drive is touched.
 
 A game file cut in parts for a FAT32 drive is listed as one: `Game.3ds.001`, `Game.3ds.002`..., or a folder `Game.3ds` with `00`, `01`... in it.

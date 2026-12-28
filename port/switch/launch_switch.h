@@ -63,7 +63,10 @@ struct Options {
     // 4: a 30 fps game's drops filled, up to 30 and no more. 5: 30 pictures a second whatever the game makes, as many in between as it takes.
     int fps60;
     int fsr;      // the screens enlarged by FSR 1 (gl_backend.cpp's gl_set_fsr): 0 off, 1 on, 2 on and sharper, 3 the lighter one
+    std::string filter;  // the screens drawn through a filter (port/filters): its file's name, "" none
     int dyn_res;  // dynamic resolution (gl_backend.cpp's dyn_step): 0 off, 1 down to 75% of the resolution chosen, 2 down to 50%
+    int output;   // the lines of the picture sent to a television (gl_backend.cpp's output_size): 0 the television's own, or 720, 1080, 1440, 2160
+    int aspect;   // the top screen's proportions (aspect.h): 0 5:3, 1 16:9 with a wider view, 2 16:9 stretched
     bool cheats;  // the cheats the player turned on are done (cheats.cpp); false: none is, and each keeps its choice
 };
 // The start_view of a game that never chose: the builder's choice for this game (build_switch.py --start-view; frontend_switch.cpp
@@ -120,6 +123,8 @@ inline const char *fps60_about(int mode) {
     }
 }
 inline constexpr const char *k_fps60_warning = "Made frames can show graphical glitches: flicker, or parts out of place.";
+const char *filter_about(const std::string &file);  // the filter's row, in both menus (Options::filter; one string, the last asked for)
+std::string filter_warning(const std::string &file);  // "" for one that doesn't make a game slower
 // FSR 1's choices (Options::fsr) as both menus show them, the cheapest first
 inline constexpr int k_fsr_order[] = {0, 3, 1, 2};
 inline int fsr_step(int mode, int step) {
@@ -140,6 +145,27 @@ inline const char *fsr_about(int mode) {
                "GPU time at each frame: if the game slows down, choose Light or a resolution a step lower.";
     default: return "The screens are enlarged as they are. The other choices keep their edges clean with AMD's FidelityFX Super Resolution 1.";
     }
+}
+// The highest resolution a game can be drawn at, times the 3DS's: at 9 the top screen alone is a 4K picture's whole height
+#if defined(__SWITCH2__) || defined(TORONJA_DESKTOP)
+constexpr int k_res_most = 9;
+#else
+constexpr int k_res_most = 5;
+#endif
+// The picture to the television (Options::output, output_size.h)
+inline const char *output_about(int lines) {
+#ifdef TORONJA_DESKTOP
+    return lines ? "The picture is made with these lines, and shown at the window's size." : "The picture has the window's own pixels.";
+#endif
+    return lines ? "The size of the picture sent to the television, docked. Fewer lines cost the GPU less; more than the television has only make it "
+                   "smoother. It isn't the resolution the game is drawn at, which is the one above."
+                 : "The picture sent out has the television's own size (up to "
+#ifdef __SWITCH2__
+                   "4K"
+#else
+                   "1080p"
+#endif
+                   "), so a resolution above that fills it shows whole. In handheld play it is always the console's screen's.";
 }
 // The dynamic resolution's choices (Options::dyn_res) as both menus show them
 inline const char *dyn_res_name(int mode) { return mode == 1 ? "Down to 75%" : mode == 2 ? "Down to 50%" : "Off"; }

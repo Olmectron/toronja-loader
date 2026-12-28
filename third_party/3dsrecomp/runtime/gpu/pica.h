@@ -134,7 +134,7 @@ void shader_jit_close();
 // model program before it leaves in that register; cleared, every vertex came out with w = 0 and nothing was drawn.) What is kept is
 // what can be known without running the program before: a temporary's component whose last write in a program copies a float uniform.
 extern float shader_left[16][4];  // what the draws before this one left in the temporaries (0 where that isn't known)
-void shader_left_draw(const ShaderProgram *p, u32 entry, const V4 *f, const bool *b, const u8 (*iu)[4]);  // at the start of each draw: the last draw's are in, this one's noted
+void shader_left_draw(const ShaderProgram *p, u32 entry, const V4 *f, const bool *b);  // at the start of each draw: the last draw's are in, this one's noted
 u64 shader_left_reads(const ShaderProgram *p, u32 entry);  // the components (register * 4 + component) entry's code reads and never writes
 // gen_vs_glsl's text for entry, given what such a program needs: the member uLeft after uInt in its uniform block, which a draw fills
 // from shader_left, and main starting with the temporaries it reads and never writes set from it. Any other program's text is left as
@@ -472,6 +472,24 @@ void pa_reconfigure(u32 topology);
 void pa_reset();
 
 DrawState *draw_state();  // current draw state (builds it and handles batch breaks)
+// More of the scene at the sides than a 3DS shows (an option of the port's menu, for a top screen shown at 16:9 instead of 5:3): what a
+// game draws in perspective is made narrower across the top screen, in every target of its proportions (turned a quarter: 3 by 5), so that
+// once shown wider it has its shape and more comes in at the sides. A flat picture (a w of 1: menus, backdrops, effects over all of the
+// screen) stays as it is, to cover the screen still, and so does the edge of a lone rectangle that ends just at the screen's (a fade drawn in
+// perspective). A guess: a game leaves out what a 3DS wouldn't show.
+extern std::atomic<bool> widen_on;  // vertex.cpp
+constexpr float k_widen = (5.0f / 3) / (16.0f / 9);
+// how much a draw of n vertices is narrowed: 1 nothing, below 0 with the rectangles' rule
+inline float widen_of(float vp_hw, float vp_hh, u32 n) {
+    if (!widen_on.load(std::memory_order_relaxed) || !(vp_hh > 0) || fabsf(vp_hw * 5 - vp_hh * 3) >= vp_hh * 0.03f) return 1.0f;
+    return n > 6 ? k_widen : -k_widen;
+}
+// a vertex's place across the top screen (gl_backend.cpp's vp_shader writes the same for the GPU's programs)
+inline float widened(float y, float w, float k) {
+    if (w == 1.0f) return y;
+    const float to = y * fabsf(k);
+    return k < 0 && fabsf(y) > 0.998f * w && fabsf(to) < w ? copysignf(w, y) : to;
+}
 void raster_triangle(const DrawState *ds, const OutVertex &v0, const OutVertex &v1,
                      const OutVertex &v2);
 // screen-space vertex (after perspective divide); attributes premultiplied by 1/w

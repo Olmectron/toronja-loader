@@ -1,9 +1,13 @@
 #if defined(RECOMP_UNIVERSAL) || defined(DIRECT_PC)
 #include "title.h"
+#include "../readable.h"
+#include "install.h"
+#include "nds.h"
 #include "wide.h"
 
 #include <dirent.h>
 #include <strings.h>
+#include <unistd.h>
 #include <sys/stat.h>
 
 #include <algorithm>
@@ -135,11 +139,22 @@ std::vector<std::string> Folders::sources() const {
             at = e + 1;
             while (!l.empty() && ((u8)l.back() <= ' ' || l.back() == '/')) l.pop_back();
             if (const size_t eq = l.find('='); eq != l.npos && !l.rfind("folder", 0)) l.erase(0, l.find_first_not_of(" \t", eq + 1));  // ("folder = ...")
-            if (l.rfind("sdmc:", 0) == 0) l = l.substr(5);
+#ifdef TORONJA_DESKTOP
+            // (a whole path to a folder beside the program is that folder: its games would be found twice, by two names)
+            if (l[0] != '#') {
+                std::replace(l.begin(), l.end(), '\\', '/');
+                char b[4096];
+                std::string here = getcwd(b, sizeof b) ? b : "";
+                std::replace(here.begin(), here.end(), '\\', '/');
+                if (here.size() > 1 && here.back() != '/' && !strncasecmp(l.c_str(), (here + "/").c_str(), here.size() + 1)) l.erase(0, here.size());
+            }
+#endif
+            if (l.rfind(CARD "/", 0) == 0) l = l.substr(sizeof CARD - 1);
             if (l.empty() || l[0] == '#') continue;
             const bool usb = !l.rfind("usb:", 0);
-            if (l[0] != '/' && !usb) l = "/" + l;
-            if (!usb) l = card + l;
+            const bool whole = usb || (l.size() > 2 && l[1] == ':');  // (a PC's "D:/...")
+            if (l[0] != '/' && !whole) l = "/" + l;
+            if (!whole) l = card + l;
             if (std::none_of(v.begin(), v.end(), [&](auto &x) { return !strcasecmp(x.c_str(), l.c_str()); })) v.push_back(l);
         }
     }
@@ -252,12 +267,21 @@ void Library::scan(const Folders &folders, const Progress &progress) {
             Ncch n;
             std::string why;
             g.problem.clear();
-            if (b.program(&keys, n, why) && n.exefs("icon", g.icon, why)) g.name = smdh_name(g.icon), g.product = n.product;
+            if (b.inside == Inside::dsi) {
+                NdsGame d;
+                if (const SourcePtr s = b.raw(b.first_content(), &keys, why); s && read_nds([&](u64 at, void *to, size_t k) { return s->read(at, to, k); }, d))
+                    g.name = d.name, g.picture = d.icon;
+                else g.problem = why;
+            } else if (b.program(&keys, n, why) && n.exefs("icon", g.icon, why)) g.name = smdh_name(g.icon), g.product = n.product;
             else g.problem = why;
         }
-        if (g.name.empty()) {
+        if (!readable(g.name)) {
             g.name = b.path.substr(b.path.rfind('/') + 1);
             g.name = g.name.substr(0, g.name.rfind('.'));
+        }
+        if (g.inside() != Inside::ctr && (exists(taken_out(b, g.name, b.path.substr(0, b.path.rfind('/')))) || exists(taken_out(b, g.name, folders.card + "/3ds-nx/roms")))) {
+            bad.push_back({b.path, "the game in it is in the list already, taken out of it"});
+            continue;
         }
         games.push_back(std::move(g));
     }

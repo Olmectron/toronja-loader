@@ -27,6 +27,10 @@
 #include "loader.h"
 #include "rt.h"
 
+#if defined(__SWITCH__) || defined(TORONJA_DESKTOP)
+#define LOG_THREAD  // the log is written by a thread of its own
+#endif
+
 u8 *g_mem;
 int g_verbose;
 static std::mutex log_mutex;
@@ -111,7 +115,7 @@ void rt_log(const char *fmt, ...) {
     if (g_log_each_line) rt_log_sync();
 }
 #else
-#ifdef __SWITCH__
+#ifdef LOG_THREAD
 bool g_log_each_line;  // every line to the card as it's logged (slow: only for a start the last start didn't get through)
 // On the Switch a line only goes into memory here; a thread of its own takes the lines to the card every 100 ms. Each line used to be
 // written and flushed by the thread that logged it, under one lock every thread shares, with an fsync every 250 ms: while the game read
@@ -219,7 +223,7 @@ void rt_log_open(const std::string &path) {
     rename(path.c_str(), (path + ".prev").c_str());
     log_file = fopen(path.c_str(), "w");
     log_path = path;
-#ifdef __SWITCH__
+#ifdef LOG_THREAD
     static bool writer;
     if (!writer) {
         pthread_attr_t attr;
@@ -236,7 +240,7 @@ void rt_log_open(const std::string &path) {
 void rt_log_sync() {
     std::lock_guard<std::mutex> lk(log_mutex);
     if (!log_file) return;
-#ifdef __SWITCH__
+#ifdef LOG_THREAD
     log_drain(true);
 #else
     fclose(log_file);
@@ -249,7 +253,7 @@ void rt_log_sync() {
 bool rt_log_read_whole(const std::string &path, std::string &out) {
     std::lock_guard<std::mutex> lk(log_mutex);
     if (path != log_path || !log_file) return false;
-#ifdef __SWITCH__
+#ifdef LOG_THREAD
     log_drain(false);
 #endif
     fclose(log_file);
@@ -263,7 +267,7 @@ bool rt_log_read_whole(const std::string &path, std::string &out) {
     return true;
 }
 
-#ifdef __SWITCH__
+#ifdef LOG_THREAD
 void rt_log_set_level(int level) {
     level = std::clamp(level, (int)LOG_CRASHES, (int)LOG_DETAILED);
     const int was = log_level.exchange(level);
@@ -290,7 +294,7 @@ void rt_log_crash(const char *) {}
 #endif
 
 void rt_log(const char *fmt, ...) {
-#ifdef __SWITCH__
+#ifdef LOG_THREAD
     {
         const int level = log_level.load(std::memory_order_relaxed);
         if (level == LOG_NORMAL && log_repeating(fmt)) return;
@@ -324,7 +328,7 @@ void rt_log(const char *fmt, ...) {
     if (log_file) {
         fprintf(log_file, "%6llu %s", (unsigned long long)g_frame, msg);
         fflush(log_file);
-#ifdef __SWITCH__
+#ifdef LOG_THREAD
         // libnx commits a file's writes to the card only on fsync or close: a game closed from HOME kept none. At most every 250 ms (each
         // one holds this lock while the card writes); a FATAL syncs at once, the lines before it with it
         static auto last_sync = std::chrono::steady_clock::now() - std::chrono::seconds(1);
@@ -356,7 +360,7 @@ void rt_fatal(const char *fmt, ...) {
 #else
     {
         std::lock_guard<std::mutex> lk(log_mutex);
-#ifdef __SWITCH__
+#ifdef LOG_THREAD
         {
             std::lock_guard<std::mutex> q(log_q_mutex);
             ring_to_queue("a FATAL");  // (crashes only: the lines kept in memory)
@@ -368,7 +372,7 @@ void rt_fatal(const char *fmt, ...) {
         if (log_file) {
             fprintf(log_file, "%6llu FATAL: %s", (unsigned long long)g_frame, msg);
             fflush(log_file);
-#ifdef __SWITCH__
+#ifdef LOG_THREAD
             fsync(fileno(log_file));
 #endif
         }
@@ -489,6 +493,8 @@ extern "C" const GuestEntry guest_entries[];
 extern "C" const u32 guest_entry_count;
 #endif
 
+const GuestEntry *guest_table(u32 &count) { return count = guest_entry_count, guest_entries; }
+
 const GuestEntry *dispatch_lookup(u32 addr) {
     u32 lo = 0, hi = guest_entry_count;
     while (lo < hi) {
@@ -561,7 +567,7 @@ static const GuestEntry *lazy_lookup(u32 addr) {
 }
 
 static bool lazy_compile(u32 addr) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(RECOMP_MODULES)
     // tools/win/build3ds.py leaves this in the run's folder: it makes lazy/lazy_<address>.dll there, built against the program's own exports
     char hexaddr[16], dll[64];
     snprintf(hexaddr, sizeof hexaddr, "%x", addr);

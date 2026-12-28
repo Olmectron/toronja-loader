@@ -31,8 +31,11 @@
 #define NX_BANNER_DK_WEAK  // (the GPU's drawing of this screen is only in a build with the deko3d renderer: null elsewhere)
 #include "banner_dk.h"
 #include "launch_switch.h"
+#include "output_size.h"
 #include "layouts_switch.h"
 #include "ui_switch.h"
+#include "../readable.h"
+#include "../filters/filters.h"
 #ifdef RECOMP_UNIVERSAL
 #include "../direct/dump.h"
 #endif
@@ -57,10 +60,6 @@ constexpr const char *k_corner = "Toronja Loader";
 #else
 constexpr const char *k_corner = "3ds-nx";
 #endif
-// colours 0xAABBGGRR (the framebuffer's RGBA_8888, little-endian)
-constexpr u32 C_BG = 0xff1a1412u, C_CARD = 0xff2a2220u, C_CARD_HI = 0xff3d302cu, C_TEXT = 0xffeeeeeeu, C_DIM = 0xff9e9e9eu,
-              C_PRIMARY = 0xffffa64fu /* (79, 166, 255): blue */, C_ACCENT = 0xff7ad2ffu /* (255, 210, 122): amber */,
-              C_GREEN = 0xff8cd681u, C_LINE = 0xff3a3a3au, C_BAR = 0xff241d1au;
 
 // This console's renderers, the first the fastest. id: RENDERER_ID of the build that is it. mode: a mode of any NRO (the software
 // rasterizer: Options::soft), the only kind chosen here. saved: its name in the launch file.
@@ -68,17 +67,16 @@ struct Renderer {
     const char *id;
     bool mode;
     const char *saved, *label, *description;
-    u32 colour;
 };
 #ifdef __SWITCH2__
 constexpr Renderer k_renderers[] = {
 #ifdef RENDERER_BOTH
     // (build_switch.py --target switch2 --backend both: the deko3d renderer over drako3d, the Switch 2's deko3d, in the same NRO)
     {"dk", false, "drako3d", "drako3d  (recommended)",
-     "The deko3d renderer on drako3d: the GPU directly, shaders made on the PC.", C_ACCENT},
+     "The deko3d renderer on drako3d: the GPU directly, shaders made on the PC."},
 #endif
     {"gl", false, "zink", "OpenGL  (on Vulkan)",
-     "OpenGL by Zink on the console's Vulkan: for a game with problems in drako3d.", C_PRIMARY},
+     "OpenGL by Zink on the console's Vulkan: for a game with problems in drako3d."},
 };
 #ifdef RENDERER_BOTH
 constexpr const char *k_saved_note = "drako3d: the GPU directly, the best choice; zink: OpenGL through Vulkan";
@@ -87,8 +85,8 @@ constexpr const char *k_saved_note = "zink: OpenGL through Vulkan";
 #endif
 #else
 constexpr Renderer k_renderers[] = {
-    {"dk", false, "deko3d", "deko3d  (recommended)", "The fastest, and the best choice for every game.", C_ACCENT},
-    {"gl", false, "opengl", "OpenGL", "Slower: for a game that fails or glitches with deko3d.", C_GREEN},
+    {"dk", false, "deko3d", "deko3d  (recommended)", "The fastest, and the best choice for every game."},
+    {"gl", false, "opengl", "OpenGL", "Slower: for a game that fails or glitches with deko3d."},
 };
 constexpr const char *k_saved_note = "deko3d: the fastest, the best choice; opengl: slower, for a game with problems in deko3d";
 #endif
@@ -125,7 +123,7 @@ struct Saved {
     int renderer = -1;  // k_renderers' index; -1: none saved
     bool show = true;
 };
-std::string saved_path(const char *game) { return std::string("sdmc:/3ds-nx/launch/") + game + ".txt"; }
+std::string saved_path(const char *game) { return std::string(CARD "/3ds-nx/launch/") + game + ".txt"; }
 // one option by its name in the game's file; a value out of range counts as none
 void set_option(const char *key, const char *val, Saved &s, Options &o) {
     const int v = atoi(val);
@@ -134,8 +132,8 @@ void set_option(const char *key, const char *val, Saved &s, Options &o) {
             if (!strcmp(val, k_renderers[i].saved)) s.renderer = i;  // (another console's name: none saved)
     } else if (!strcmp(key, "show")) s.show = v != 0;
     else if (!strcmp(key, "precise_position")) o.precise_choice = v == 0 || v == 1 ? v : -1;  // (2, a test once: the game's)
-    else if (!strcmp(key, "res_handheld")) { if (v >= 1 && v <= 5) o.res_handheld = v; }
-    else if (!strcmp(key, "res_docked")) { if (v >= 1 && v <= 5) o.res_docked = v; }
+    else if (!strcmp(key, "res_handheld")) { if (v >= 1) o.res_handheld = std::min(v, k_res_most); }
+    else if (!strcmp(key, "res_docked")) { if (v >= 1) o.res_docked = std::min(v, k_res_most); }
     else if (!strcmp(key, "layout")) { if (v >= 0 && v < layouts::count()) o.layout = v; }
     else if (!strcmp(key, "show_fps")) { if (v >= 0) o.show_fps = v != 0; }
     else if (!strcmp(key, "gpu_effects")) o.gpu_effects = v != 0;
@@ -164,8 +162,11 @@ void set_option(const char *key, const char *val, Saved &s, Options &o) {
     else if (!strcmp(key, "new_3ds")) o.new_3ds = v != 0;
     else if (!strcmp(key, "start_view")) { if (v == 0 || v == 1) o.start_view = v; }
     else if (!strcmp(key, "fps60")) { if (fps60_mode(v)) o.fps60 = v; }
+    else if (!strcmp(key, "filter")) o.filter = val;  // (its file's name; none by an empty line: read_saved)
     else if (!strcmp(key, "fsr")) { if (v >= 0 && v <= 3) o.fsr = v; }
     else if (!strcmp(key, "dynamic_res")) { if (v >= 0 && v <= 2) o.dyn_res = v; }
+    else if (!strcmp(key, "output")) { if (output::known(v)) o.output = v; }
+    else if (!strcmp(key, "aspect")) { if (v >= 0 && v < aspect::k_3ds) o.aspect = v; }
     else if (!strcmp(key, "cheats")) o.cheats = v != 0;
 }
 // "--set key=value" (nx2-flow's options for the game): over what the game's file says, for this start. The file keeps what it said
@@ -187,8 +188,10 @@ void not_asked(const char *game) {
     std::string text;
     FILE *f = fopen(saved_path(game).c_str(), "r");
     if (!f) return;
-    char line[256], k[32], val[64];
+    char line[1024], k[32], val[64];
+    const auto layout = asked_values.find("layout");
     while (fgets(line, sizeof line, f)) {
+        if (layout != asked_values.end() && !strncmp(line, "layout_name", 11) && text.find("\nlayout = " + layout->second.value + "\n") == text.npos) continue;
         const auto it = sscanf(line, " %31[a-z_0-9] = %63[^\r\n ]", k, val) == 2 ? asked_values.find(k) : asked_values.end();
         if (it == asked_values.end() || it->second.value != val) text += line;
         else if (!it->second.was.empty()) text += it->first + " = " + it->second.was + "\n";
@@ -215,11 +218,20 @@ void asked_options(const char *game, int argc, char **argv, Saved &s, Options &o
 Saved read_saved(const char *game, Options &o) {
     Saved s;
     if (FILE *f = fopen(saved_path(game).c_str(), "r")) {
-        char line[128], key[32], val[64];
+        char line[1024], key[32], val[64];
+        std::string layout_name, left_out;
+        bool by_name = false;
         int r3 = -1, r3_count = 4;  // (a file from before the game had more than the first four layouts)
         bool first_chosen = false;  // whether drako3d was already the first choice when the file was written (its note says so)
         while (fgets(line, sizeof line, f))
-            if (line[0] == '#') {
+            if (int at = 0; sscanf(line, " layout_name = %n", &at) == 0 && at) {
+                layout_name = line + at;
+            } else if (at = 0, sscanf(line, " layouts_left_out = %n", &at) == 0 && at) {
+                left_out = line + at, by_name = true;
+            } else if (at = 0, sscanf(line, " filter = %n", &at) == 0 && at) {
+                o.filter = line + at;
+                while (!o.filter.empty() && (u8)o.filter.back() <= ' ') o.filter.pop_back();
+            } else if (line[0] == '#') {
                 if (strstr(line, "drako3d: the GPU directly, the best")) first_chosen = true;
             } else if (sscanf(line, " %31[a-z_0-9] = %63[^\r\n ]", key, val) == 2) {
                 const int v = atoi(val);
@@ -239,17 +251,22 @@ Saved read_saved(const char *game, Options &o) {
             const unsigned bits = (((unsigned)r3 & known) | ~known) & layouts::all_bits();
             if (bits) o.r3_layouts = bits;
         }
+        // by name, which counts more than the places above: layouts come and go (layout_editor.h)
+        for (std::string *t : {&layout_name, &left_out})
+            while (!t->empty() && (u8)t->back() <= ' ') t->pop_back();
+        if (by_name) o.r3_layouts = layouts::bits_without(left_out);
+        if (const int i = layout_name.empty() ? -1 : layouts::named(layout_name, o.layout); i >= 0) o.layout = i;
     }
     return s;
 }
 void write_saved(const char *game, const Saved &s, const Options &o) {
-    mkdir("sdmc:/3ds-nx", 0777);
-    mkdir("sdmc:/3ds-nx/launch", 0777);
+    mkdir(CARD "/3ds-nx", 0777);
+    mkdir(CARD "/3ds-nx/launch", 0777);
     if (FILE *f = fopen(saved_path(game).c_str(), "w")) {
         fprintf(f, "# this game's options: the screen before it and the in-game menu (+ and -) write this file\n"
                    "# %s\nrenderer = %s\n# 1: the screen before the game shown at start (hold B while it starts to see it when it's off)\n"
                    "show = %d\n"
-                   "# resolution, times the 3DS's (1 to 5)\nres_handheld = %d\nres_docked = %d\n"
+                   "# resolution, times the 3DS's (1 to 5; 1 to 9 on a Switch 2)\nres_handheld = %d\nres_docked = %d\n"
                    "# screen layout: 0 side by side, 1 large top, 2 large bottom, 3 top only, 4 bottom only, 5 on the game's own\nlayout = %d\n"
                    "# the layouts R3 goes through, a bit each (1 side by side, 2 large top, 4 large bottom, 8 top only, 16 bottom only,\n"
                    "# 32 on the game's own), and how many layouts the game had when this was written\nr3_layouts = %u\nr3_count = %d\n"
@@ -259,6 +276,8 @@ void write_saved(const char *game, const Saved &s, const Options &o) {
                    "# advanced: exact vertex depth, 1 on, 0 off, -1 the game's own choice (its render.txt)\nprecise_position = %d\n",
                 k_saved_note, k_renderers[s.renderer >= 0 ? s.renderer : k_self].saved, (int)s.show, o.res_handheld, o.res_docked,
                 o.layout, o.r3_layouts, layouts::count(), (int)o.show_fps, (int)o.shader_bar, (int)o.gpu_effects, o.gpu_vs, o.precise_choice);
+        fprintf(f, "# the layout by its name, which counts more than its number; and those this game leaves out, by name, a | between them\n"
+                   "layout_name = %s\nlayouts_left_out = %s\n", layouts::at(o.layout).name.c_str(), layouts::left_out(o.r3_layouts).c_str());
         fprintf(f, "# the save slot the game plays on (1 to 9), chosen on the screen before it\nsave_slot = %d\n", o.save_slot);
         fprintf(f, "# advanced: under the frame rate while the game plays, the resolution; the clocks and how busy each is\n"
                    "show_res = %d\nshow_stats = %d\n", (int)o.show_res, (int)o.show_stats);
@@ -289,8 +308,11 @@ void write_saved(const char *game, const Saved &s, const Options &o) {
                    "# 2: and the frames a 60 fps game misses are filled the same way; 3 (Switch 2): up to 120 a second where the screen has them\n"
                    "fps60 = %d\n", o.fps60);
         fprintf(f, "# the screens enlarged by FSR 1: 0 off, 1 on, 2 on and sharper, 3 the lighter one\nfsr = %d\n", o.fsr);
+        fprintf(f, "# the screens drawn through a filter, one of 3ds-nx/filters by its file's name (FSR 1 is off meanwhile); nothing: none\nfilter = %s\n", o.filter.c_str());
         fprintf(f, "# dynamic resolution: where the GPU can't keep up, the top screen's scene is drawn at less than the resolution above, down\n"
                    "# to 75%% of it (1) or 50%% (2); 0 never\ndynamic_res = %d\n", o.dyn_res);
+        fprintf(f, "# the picture sent to a television: 0 as many lines as it has, or 720, 1080 (and on a Switch 2 1440, 2160)\noutput = %d\n", o.output);
+        fprintf(f, "# the top screen: 0 at its own 5:3, 1 at 16:9 with a wider view of the 3D scenes, 2 at 16:9 stretched\naspect = %d\n", o.aspect);
         fprintf(f, "# 0: none of the game's cheats is done (sdmc:/3ds-nx/cheats/<title id>.txt)\ncheats = %d\n", (int)o.cheats);
         if (o.language_known)
             fprintf(f, "# the game's language: -1 the console's; 0 Japanese, 1 English, 2 French, 3 German, 4 Italian, 5 Spanish, 6 Chinese\n"
@@ -299,7 +321,7 @@ void write_saved(const char *game, const Saved &s, const Options &o) {
         not_asked(game);
     }
 }
-enum Row { R_RENDERER, R_SLOT, R_RES_HANDHELD, R_RES_DOCKED, R_LAYOUT, R_FPS, R_LANGUAGE, R_NEW3DS, R_LOADS, R_SECOND_CORE, R_VIEW, R_SHOW, R_FPS60, R_FSR, R_CHEATS, R_SHOW_RES, R_SHOW_STATS, R_DYN_RES, R_COUNT };
+enum Row { R_RENDERER, R_SLOT, R_RES_HANDHELD, R_RES_DOCKED, R_LAYOUT, R_FPS, R_LANGUAGE, R_NEW3DS, R_LOADS, R_SECOND_CORE, R_VIEW, R_SHOW, R_FPS60, R_FSR, R_FILTER, R_CHEATS, R_SHOW_RES, R_SHOW_STATS, R_DYN_RES, R_OUTPUT, R_ASPECT, R_COUNT };
 const char *k_languages[] = {"Japanese", "English", "French", "German", "Italian", "Spanish", "Chinese (simplified)",
                              "Korean", "Dutch", "Portuguese", "Russian", "Chinese (traditional)"};
 // what the game is told with no choice of the player's (services/languages.h's pick_language): the console's, if the game has it;
@@ -313,8 +335,7 @@ int console_pick(const Options &o) {
 // What the screen opens on, as a 3DS's HOME Menu shows a game: its 3D banner (exefs/banner.bin) moving over a light background, with
 // the banner's jingle, and turning a little as the console is moved; or the game's icon (exefs/icon.bin) on a plate of glass
 // (Options::start_view, and what a game without a banner gets). Two buttons under it: A starts the game, Y opens the options.
-constexpr u32 F_TEXT = 0xff3a3432u, F_DIM = 0xff8a8580u, F_BLUE = 0xffe08a2au /* (42, 138, 224) */, F_WHITE = 0xffffffffu,
-              F_EDGE = 0xffc4c0bcu;
+// Its colours are the theme's (theme.h), as every menu's.
 
 std::vector<u8> read_file(const std::string &path, size_t most = 16u << 20) {
     std::vector<u8> out;
@@ -398,16 +419,8 @@ struct Front {
             model ? "read" : banner.empty() ? "none" : "not understood", (unsigned)banner.size(), model ? (unsigned)model->meshes.size() : 0u,
             model ? (unsigned)model->frames : 0u, model ? (unsigned)(model->sound.size() / 2) : 0u,
             (unsigned)(armTicksToNs(armGetSystemTick() - a) / 1000000), icon.empty() ? "none" : "read");
-        // The background: near white at the top to a light grey, in large squares a shade apart, as the 3DS's own
         bg.resize(1280 * 720);
-        for (int y = 0; y < 720; y++)
-            for (int x = 0; x < 1280; x++) {
-                int v = 246 - y * 30 / 720;
-                if (((x + 2000 - y / 2) / 64 + y / 64) & 1) v -= 4;
-                const int d = std::abs(x - 640) / 40;  // a little darker to the sides
-                v = std::max(0, v - d * d / 24);
-                bg[(size_t)y * 1280 + x] = 0xff000000u | (u32)std::min(255, v + 3) << 16 | (u32)v << 8 | (u32)v;
-            }
+        theme::paint(bg.data(), 1280);
         // movement: the console's own sensor in handheld, the controllers' otherwise
         hidGetSixAxisSensorHandles(&six[0], 1, HidNpadIdType_Handheld, HidNpadStyleTag_NpadHandheld);
         hidGetSixAxisSensorHandles(&six[1], 1, HidNpadIdType_No1, HidNpadStyleTag_NpadFullKey);
@@ -488,7 +501,7 @@ struct Front {
     // frame at half that size on one core of the first Switch (measured 2026-12-10, a banner of 6 meshes). So it is drawn by every core
     // the program has, each taking one row in `bands` (rows are independent of each other), on threads of their own, and the screen
     // keeps its sixty frames a second whatever the banner takes.
-#ifdef __SWITCH2__
+#if defined(__SWITCH2__) || defined(TORONJA_DESKTOP)
     static constexpr int k_rw = k_bw, k_rh = k_bh;
 #else
     static constexpr int k_rw = k_bw / 2, k_rh = k_bh / 2;  // (the first Switch draws it at half the size)
@@ -515,7 +528,7 @@ struct Front {
         if (step == 0) {
             // one with no animation of its own sways a little, so it is seen to be a model
             const float sway = model->Animated() ? 0.0f : 0.38f * std::sin(frame_t * 0.9f);
-            banner3d::Render(*model, frame_t, frame_turn + sway, frame_tip, small.data(), rw, rh, 0xffe6e4e4u, bands, band, nullptr, &verts);
+            banner3d::Render(*model, frame_t, frame_turn + sway, frame_tip, small.data(), rw, rh, S_BG, bands, band, nullptr, &verts);
             return;
         }
         // (each pixel goes straight onto the screen's background, here on these threads: the screen's thread only copies rows)
@@ -605,7 +618,7 @@ struct Front {
         next.resize((size_t)k_bw * k_bh);
         {  // every vertex once, for every thread's rows
             const float sway = model->Animated() ? 0.0f : 0.38f * std::sin(frame_t * 0.9f);
-            banner3d::Render(*model, frame_t, frame_turn + sway, frame_tip, small.data(), k_rw, k_rh, 0xffe6e4e4u, 1, 0, &verts);
+            banner3d::Render(*model, frame_t, frame_turn + sway, frame_tip, small.data(), k_rw, k_rh, S_BG, 1, 0, &verts);
             vertex_ticks += armGetSystemTick() - began;
         }
         step(0);
@@ -684,13 +697,14 @@ struct Front {
         const int size = 240, pw = 400, ph = 304, r = 44;
         const int cx = 640 + (int)(yaw * 90.0f), cy = 330 + (int)(7.0f * std::sin(t * 1.7f)) + (int)(pitch * 60.0f);
         const int px = cx - pw / 2, py = cy - ph / 2;
+        const u32 k_glass = theme::dark(S_BG) ? theme::mix(S_BG, 0xffffffffu, 0.22f) : 0xffffffffu;
         for (int k = 0; k < 6; k++) c.glass(px - 10 + k * 2, py + 18 + k * 2, pw + 20 - k * 4, ph - k * 4 + 8, r, 0xff505050u, 10);  // its shadow
-        c.glass(px, py, pw, ph, r, F_WHITE, 200);
-        c.glass(px + 6, py + 6, pw - 12, ph / 2 - 6, r - 6, F_WHITE, 110);  // the light on its upper half
-        c.glass(px, py, pw, ph, r, F_WHITE, 0);
+        c.glass(px, py, pw, ph, r, k_glass, 200);
+        c.glass(px + 6, py + 6, pw - 12, ph / 2 - 6, r - 6, k_glass, 110);  // the light on its upper half
+        c.glass(px, py, pw, ph, r, k_glass, 0);
         const int ix = cx - size / 2, iy = cy - size / 2, ir = 30;
         if (icon.empty()) {
-            c.round_rect(ix, iy, size, size, ir, F_EDGE);
+            c.round_rect(ix, iy, size, size, ir, S_LINE);
             return;
         }
         c.glass(ix - 4, iy - 4, size + 8, size + 8, ir + 4, 0xff606060u, 60);
@@ -744,25 +758,26 @@ struct Front {
         }
     }
     void bar(Canvas &c) const {
-        constexpr u32 k_bed = 0xffd2cecau, k_plate = 0xfff6f4f2u, k_plate_down = 0xffdedad6u, k_shade = 0xffb4b0acu, k_blue_down = 0xffc47420u,
-                      k_blue_shade = 0xffa86018u;
+        const u32 k_bed = theme::mix(S_BG, theme::dark(S_BG) ? 0xff000000u : S_TEXT, 0.2f), k_shade = theme::mix(k_bed, 0xff000000u, 0.25f);
+        const u32 k_plate = S_ROW, k_plate_down = theme::mix(S_ROW, 0xff000000u, 0.12f);
+        const u32 k_blue_down = theme::mix(S_HI, 0xff000000u, 0.12f), k_blue_shade = theme::mix(S_HI, 0xff000000u, 0.35f);
         c.rect(0, k_bar_y, 1280, 720 - k_bar_y, k_bed);
         c.rect(0, k_bar_y, 1280, 2, k_shade);
         const int y = k_bar_y + 10, h = 720 - k_bar_y - 20, cy = y + h / 2;
         auto plate = [&](int x, int w, int which, bool blue) {
             const bool down = pressed == which;
             c.round_rect(x, y + 3, w, h, 16, blue ? k_blue_shade : k_shade);  // its lower edge
-            c.round_rect(x, y + (down ? 2 : 0), w, h, 16, blue ? (down ? k_blue_down : F_BLUE) : (down ? k_plate_down : k_plate));
+            c.round_rect(x, y + (down ? 2 : 0), w, h, 16, blue ? (down ? k_blue_down : S_HI) : (down ? k_plate_down : k_plate));
             return down ? 2 : 0;
         };
         {  // back: an arrow to the left
             const int d = plate(8, k_back_w - 14, B_BACK, false);
-            c.tri(62, cy + d, 86, cy - 14 + d, 86, cy + 14 + d, F_TEXT);
-            badge(c, 8 + k_back_w - 14 - 8 - 26, y + 7 + d, "B", F_TEXT, F_WHITE);
+            c.tri(62, cy + d, 86, cy - 14 + d, 86, cy + 14 + d, S_ROW_TEXT);
+            badge(c, 8 + k_back_w - 14 - 8 - 26, y + 7 + d, "B", S_ROW_TEXT, S_ROW);
         }
         auto wide = [&](int x, int w, int which, bool blue, const char *label, const char *key) {
             const int d = plate(x, w, which, blue);
-            const u32 ink = blue ? F_WHITE : F_TEXT;
+            const u32 ink = blue ? S_INK : S_ROW_TEXT;
             const int total = 34 + 16 + text_w(label, 2), ix = x + (w - total) / 2, iy = cy + d;
             if (which == B_START) {  // a triangle pointing right: go
                 c.tri(ix + 4, iy - 16, ix + 4, iy + 16, ix + 32, iy, ink);
@@ -772,11 +787,11 @@ struct Front {
                     const float ly = iy - 11.0f + k * 11.0f;
                     c.stroke(ix + 1.0f, ly, ix + 33.0f, ly, 3.0f, ink);
                     c.round_rect(ix + k_knob[k] - 6, (int)ly - 6, 12, 12, 6, ink);
-                    c.round_rect(ix + k_knob[k] - 3, (int)ly - 3, 6, 6, 3, blue ? F_BLUE : k_plate);
+                    c.round_rect(ix + k_knob[k] - 3, (int)ly - 3, 6, 6, 3, blue ? S_HI : k_plate);
                 }
             }
             c.text(ix + 34 + 16, iy - 16, label, ink, 2);
-            badge(c, x + w - 10 - 26, y + 7 + d, key, blue ? F_WHITE : F_TEXT, blue ? F_BLUE : F_WHITE);  // in its top right corner
+            badge(c, x + w - 10 - 26, y + 7 + d, key, ink, blue ? S_HI : S_ROW);  // in its top right corner
         };
         wide(k_back_w, k_mid - k_back_w - 6, B_OPTIONS, false, "Settings", "Y");
         wide(k_mid, 1280 - k_mid - 8, B_START, true, "Start", "A");
@@ -791,7 +806,7 @@ struct Front {
         if (gpu_banner) {
             const u64 began = armGetSystemTick();
             const float sway = model->Animated() ? 0.0f : 0.38f * std::sin(t * 0.9f);
-            banner3d::Render(*model, t, yaw + sway, pitch, nullptr, k_bw, k_bh, 0xffe6e4e4u, 1, 0, &verts);
+            banner3d::Render(*model, t, yaw + sway, pitch, nullptr, k_bw, k_bh, S_BG, 1, 0, &verts);
             vertex_ticks += armGetSystemTick() - began;
             frames_drawn++;
             if (still_drawn) return false;
@@ -799,9 +814,9 @@ struct Front {
         still_drawn = gpu_banner;
         for (int y = 0; y < 720; y++) memcpy(c.px + (size_t)y * c.stride, bg.data() + (size_t)y * 1280, 1280 * 4);
         const std::string name = plain_name(title, (1280 - 96) / 32);
-        c.text((1280 - text_w(name, 2)) / 2, 30, name.c_str(), F_TEXT, 2);
+        c.text((1280 - text_w(name, 2)) / 2, 30, name.c_str(), S_TEXT, 2);
         // (the corner's label only where a long name leaves it room)
-        if ((1280 + text_w(name, 2)) / 2 + 24 < 1280 - 56 - text_w(k_corner)) c.text(1280 - 56 - text_w(k_corner), 38, k_corner, F_DIM);
+        if ((1280 + text_w(name, 2)) / 2 + 24 < 1280 - 56 - text_w(k_corner)) c.text(1280 - 56 - text_w(k_corner), 38, k_corner, S_DIM);
         wanted.store(model && !icon_view && !gpu);
         if (gpu_banner) {
         } else if (model && !icon_view) draw_banner(c, k_bx, k_by, t);
@@ -812,8 +827,19 @@ struct Front {
 };
 }  // namespace
 
+const char *filter_about(const std::string &file) {
+    static std::string s;
+    const int i = filters::named(file);
+    s = i ? filters::about(i) : "The screens as they are. A filter makes them look like another screen's, or drawn another way; it takes FSR 1's place. More of them can be put in 3ds-nx/filters.";
+    return s.c_str();
+}
+
+std::string filter_warning(const std::string &file) { return filters::warning(filters::named(file), filters::FOR_3DS); }
+
 Result run(const char *game, const char *game_dir, Options &o, int argc, char **argv) {
     const std::string self = argc > 0 && argv[0] ? argv[0] : "";
+    theme::load();
+    filters::open(CARD "/3ds-nx/filters");
     for (int i = 1; i < argc; i++)
         if (!strcmp(argv[i], "--launched")) {  // (chosen on the other one's screen a moment ago)
             Saved s = read_saved(game, o);
@@ -865,7 +891,7 @@ Result run(const char *game, const char *game_dir, Options &o, int argc, char **
 #else
     std::string title = nacp_title(self);
 #endif
-    if (title.empty()) title = game;
+    if (!readable(title)) title = game;
     const std::string whole_title = title;  // (the banner's screen has room for more of it, and cuts it itself)
     if (title.size() > 34) title = title.substr(0, 33) + "~";
 
@@ -873,7 +899,7 @@ Result run(const char *game, const char *game_dir, Options &o, int argc, char **
     // plain framebuffer otherwise, everything drawn by this program. A start that ended while the GPU's screen was being set up leaves
     // its mark on the card: this build and how many times in a row. After two, this build uses the plain one; another build tries again
     // (one end, whatever it came from, left a card with the plain screen for good: 48 ms a frame on a Switch 1's CPU).
-    static const char *const k_trying = "sdmc:/3ds-nx/launch/start-screen-gpu.trying";
+    static const char *const k_trying = CARD "/3ds-nx/launch/start-screen-gpu.trying";
     Framebuffer fb;
     bool gpu = false;
     u32 gpu_frames = 0;
@@ -888,8 +914,8 @@ Result run(const char *game, const char *game_dir, Options &o, int argc, char **
         if (ended >= 2) {
             LOG("[launch] the start screen's GPU drawing did not get through its first frames twice (%s says so): drawn in software\n", k_trying);
         } else {
-            mkdir("sdmc:/3ds-nx", 0777);
-            mkdir("sdmc:/3ds-nx/launch", 0777);
+            mkdir(CARD "/3ds-nx", 0777);
+            mkdir(CARD "/3ds-nx/launch", 0777);
             if (FILE *m = fopen(k_trying, "wb")) fprintf(m, "%s\n%d\n", __DATE__ " " __TIME__, ended + 1), fclose(m);
             gpu = nx_banner_dk_open(nwindowGetDefault());
             if (!gpu) remove(k_trying);
@@ -909,31 +935,43 @@ Result run(const char *game, const char *game_dir, Options &o, int argc, char **
         std::vector<int> rows;
     };
     const std::vector<Section> sections = {
+#ifdef TORONJA_DESKTOP
+        {"General", {R_SLOT, R_LANGUAGE, R_FPS, R_SHOW_RES, R_LOADS, R_SECOND_CORE, R_CHEATS}},
+        {"Graphics", {R_RES_DOCKED, R_DYN_RES, R_OUTPUT, R_ASPECT, R_LAYOUT, R_FSR, R_FILTER, R_FPS60}},
+#else
         {"General", {R_SLOT, R_LANGUAGE, R_FPS, R_SHOW_RES, R_SHOW_STATS, R_LOADS, R_SECOND_CORE, R_CHEATS}},
-        {"Graphics", {R_RENDERER, R_RES_HANDHELD, R_RES_DOCKED, R_DYN_RES, R_LAYOUT, R_FSR, R_FPS60}},
+        {"Graphics", {R_RENDERER, R_RES_HANDHELD, R_RES_DOCKED, R_DYN_RES, R_OUTPUT, R_ASPECT, R_LAYOUT, R_FSR, R_FILTER, R_FPS60}},
+#endif
         {"Controls", {R_NEW3DS}},
         {"Start screen", {R_VIEW, R_SHOW}},
     };
     const int n_sections = (int)sections.size();
     int section = 0, item = 0;  // section == n_sections: the start button
     bool in_rows = false;       // the rows on the right have the cursor (else the sections)
-    static const char *k_label[R_COUNT] = {"Renderer", "Save slot", "Resolution (handheld)", "Resolution (docked)", "Screen layout", "Show FPS",
-                                          "Game language", "New 3DS mode", "Loads", "Second core", "This screen shows", "Show this screen", "Frames in between", "FSR 1 upscaling", "Cheats", "Show resolution", "Show clocks and load", "Dynamic resolution"};
+    static const char *k_label[R_COUNT] = {"Renderer", "Save slot", "Resolution (handheld)", k_desktop ? "Resolution" : "Resolution (docked)", "Screen layout", "Show FPS",
+                                          "Game language", "New 3DS mode", "Loads", "Second core", "This screen shows", "Show this screen", "Frames in between", "FSR 1 upscaling", "Picture filter", "Cheats", "Show resolution", "Show clocks and load", "Dynamic resolution", k_desktop ? "Picture" : "Picture to the TV", aspect::k_row};
     auto change = [&](int row, int step) {
         switch (row) {
         case R_RENDERER:
             if (choices > 1) do saved.renderer = (saved.renderer + step + k_count) % k_count;
                 while (!there[saved.renderer]);
             break;
-        case R_RES_HANDHELD: o.res_handheld = (o.res_handheld + step + 4) % 5 + 1; break;
-        case R_RES_DOCKED: o.res_docked = (o.res_docked + step + 4) % 5 + 1; break;
-        case R_LAYOUT: o.layout = (o.layout + step + layouts::count()) % layouts::count(); break;
+        case R_RES_HANDHELD: o.res_handheld = (o.res_handheld - 1 + step + k_res_most) % k_res_most + 1; break;
+        case R_RES_DOCKED: o.res_docked = (o.res_docked - 1 + step + k_res_most) % k_res_most + 1; break;
+        case R_LAYOUT: o.layout = layouts::step_shown(o.layout, step, o.r3_layouts); break;
         case R_FPS: o.show_fps = !o.show_fps; break;
         case R_SHOW_RES: o.show_res = !o.show_res; break;
         case R_SHOW_STATS: o.show_stats = !o.show_stats; break;
         case R_FPS60: o.fps60 = fps60_step(o.fps60, step); break;
         case R_FSR: o.fsr = fsr_step(o.fsr, step); break;
+        case R_FILTER: {
+            const int i = filters::next_3ds(filters::named(o.filter), step);
+            o.filter = i ? filters::list()[(size_t)i].file : "";
+            break;
+        }
         case R_DYN_RES: o.dyn_res = (o.dyn_res + step + 3) % 3; break;
+        case R_OUTPUT: o.output = output::step(o.output, step); break;
+        case R_ASPECT: if (!layouts::game_wide()) o.aspect = (o.aspect + aspect::k_3ds + step) % aspect::k_3ds; break;
         case R_CHEATS: o.cheats = !o.cheats; break;
         case R_SLOT: o.save_slot = (o.save_slot - 1 + step + 9) % 9 + 1; break;
         case R_LANGUAGE: {  // the console's, then each the game has, in turn (the game is told it as it starts: at once)
@@ -959,7 +997,6 @@ Result run(const char *game, const char *game_dir, Options &o, int argc, char **
         switch (row) {
         case R_RENDERER:
             snprintf(v, size, choices > 1 ? "< %s >" : "%s", k_renderers[saved.renderer].label);
-            colour = k_renderers[saved.renderer].colour;
             break;
         case R_RES_HANDHELD: snprintf(v, size, "< %dx  %dx%d >", o.res_handheld, 400 * o.res_handheld, 240 * o.res_handheld); break;
         case R_RES_DOCKED: snprintf(v, size, "< %dx  %dx%d >", o.res_docked, 400 * o.res_docked, 240 * o.res_docked); break;
@@ -968,21 +1005,24 @@ Result run(const char *game, const char *game_dir, Options &o, int argc, char **
         case R_SHOW_RES: snprintf(v, size, "%s", o.show_res ? "On" : "Off"); break;
         case R_SHOW_STATS: snprintf(v, size, "%s", o.show_stats ? "On" : "Off"); break;
         case R_FPS60: snprintf(v, size, "< %s >", fps60_name(o.fps60)); break;
+        case R_FILTER: snprintf(v, size, "< %s >", filters::list()[(size_t)filters::named(o.filter)].name.c_str()); break;
         case R_FSR: snprintf(v, size, "< %s >", fsr_name(o.fsr)); break;
         case R_DYN_RES: snprintf(v, size, "< %s >", dyn_res_name(o.dyn_res)); break;
+        case R_OUTPUT: snprintf(v, size, "< %s >", output::name(o.output)); break;
+        case R_ASPECT: snprintf(v, size, layouts::game_wide() ? "%s" : "< %s >", layouts::game_wide() ? aspect::k_3ds_patched : aspect::k_3ds_names[o.aspect]); break;
         case R_CHEATS: snprintf(v, size, "%s", o.cheats ? "On" : "Off"); break;
         case R_SLOT:
             snprintf(v, size, "< %d >", o.save_slot);
-            if (o.slots_used >> o.save_slot & 1) colour = C_GREEN;
+            if (o.slots_used >> o.save_slot & 1) colour = theme::readable(S_GOOD, S_BG);
             break;
         case R_LANGUAGE:
             if (o.language_known && o.language >= 0) snprintf(v, size, "< %s >", k_languages[o.language]);
-            else if (o.language_known) snprintf(v, size, "< Console's (%s) >", k_languages[console_pick(o)]);
+            else if (o.language_known) snprintf(v, size, k_desktop ? "< This PC's (%s) >" : "< Console's (%s) >", k_languages[console_pick(o)]);
             else snprintf(v, size, "< As the game last had it >");
             break;
         case R_NEW3DS:
             snprintf(v, size, "%s", o.new_3ds ? "On" : "Off");
-            if (o.new_3ds) colour = C_ACCENT;
+            if (o.new_3ds) colour = S_WARN;
             break;
         case R_LOADS: {
             static const char *k[] = {"As on a 3DS", "2x", "4x", "Fastest"};
@@ -998,17 +1038,20 @@ Result run(const char *game, const char *game_dir, Options &o, int argc, char **
         switch (row) {
         case R_RENDERER: return k_renderers[saved.renderer].description;
         case R_RES_HANDHELD: return "How many times the 3DS's 400x240 the game is drawn at with the console in your hands.";
-        case R_RES_DOCKED: return "How many times the 3DS's 400x240 the game is drawn at with the console in its dock.";
+        case R_RES_DOCKED: return k_desktop ? "How many times the 3DS's 400x240 the game is drawn at." : "How many times the 3DS's 400x240 the game is drawn at with the console in its dock.";
         case R_LAYOUT: return "Where the 3DS's two screens go on this one. More layouts, and which of them R3 goes through, are in the game's menu "
-                              "(+ and -).";
+                              MENU_KEYS ".";
         case R_FPS: return "The frame rate, in a corner while the game plays.";
         case R_SHOW_RES: return "The resolution the game is drawn at, under the frame rate.";
         case R_SHOW_STATS: return "The CPU's, the GPU's and the memory's clocks, and how busy each is, under the frame rate.";
         case R_FPS60: return fps60_about(o.fps60);
+        case R_FILTER: return filter_about(o.filter);
         case R_FSR: return fsr_about(o.fsr);
         case R_DYN_RES: return dyn_res_about(o.dyn_res);
+        case R_OUTPUT: return output_about(o.output);
+        case R_ASPECT: return layouts::game_wide() ? "Its code is changed for 16:9 already: a patch, or a mod." : aspect::about_3ds(o.aspect);
         case R_CHEATS:
-            return "Off: none of the game's cheats is done. Each is turned on in the game's menu (+ and -), under Cheats.";
+            return "Off: none of the game's cheats is done. Each is turned on in the game's menu " MENU_KEYS ", under Cheats.";
         case R_SLOT:
             return std::string("Nine saves of the game, each on its own. Slot ") + (char)('0' + o.save_slot) +
                    (o.slots_used >> o.save_slot & 1 ? " has a save." : " is empty: the game starts new on it.");
@@ -1051,8 +1094,10 @@ Result run(const char *game, const char *game_dir, Options &o, int argc, char **
         }
         // what the chosen row is for (the first row's, while the cursor is on the sections)
         const int shown = rows[in_rows ? item : 0];
-        s.about.push_back({about(shown), shown == R_NEW3DS && o.new_3ds ? C_ACCENT : S_DIM});
+        s.about.push_back({about(shown), shown == R_NEW3DS && o.new_3ds ? S_WARN : S_DIM});
         if (shown == R_FPS60) s.about.push_back({k_fps60_warning, S_WARN});
+        if (shown == R_FILTER)
+            if (const std::string w = filter_warning(o.filter); !w.empty()) s.about.push_back({w, S_WARN});
         if (shown == R_LAYOUT)
             if (const char *w = layouts::warning(layouts::at(o.layout))) s.about.push_back({w, S_WARN});
         return s;
@@ -1170,7 +1215,10 @@ Result run(const char *game, const char *game_dir, Options &o, int argc, char **
         }
 
         Canvas c = begin();
-        ui::draw(c, screen());
+        theme::paint(c.px, c.stride);
+        ui::Screen now = screen();
+        now.painted = true;
+        ui::draw(c, now);
         end(true, nullptr);
     }
     front.close();
@@ -1195,7 +1243,10 @@ Options defaults() {
     o.res_handheld = 2, o.res_docked = 3;  // (what a Switch 1 holds in most games)
 #endif
     o.layout = 0, o.show_fps = false, o.soft = false, o.precise = 1, o.precise_choice = -1;
-    o.gpu_effects = true, o.gpu_vs = 1, o.shader_bar = true, o.r3_layouts = layouts::all_bits();
+    o.gpu_effects = true;
+    o.gpu_vs = k_desktop ? 0 : 1;  // (a PC's CPU has time for them, and its GPU's driver would make code for each anew with every vertex layout,
+                                   // blend and format it is drawn with: 4.9 s at one new scene, 0.16 s with the CPU, 2026-12-23)
+    o.shader_bar = true, o.r3_layouts = layouts::all_bits();
     o.show_res = o.show_stats = false;
     o.log_level = 1;
     o.language = -1, o.language_known = false, o.languages = 0, o.console_language = -1;
@@ -1210,7 +1261,8 @@ Options defaults() {
     o.start_view = default_start_view ? 1 : 0;
     o.fps60 = fps60_mode(default_fps60) ? default_fps60 : 0;
     o.fsr = default_fsr >= 0 && default_fsr <= 3 ? default_fsr : 0;
-    o.dyn_res = 0;
+    o.filter.clear();
+    o.dyn_res = 0, o.output = 0, o.aspect = 0;
     o.cheats = true;
     return o;
 }

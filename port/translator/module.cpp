@@ -8,8 +8,10 @@
 #include <unordered_map>
 
 #include "../switch/game_module.h"
-#include "a64.h"
 #include "emit.h"
+#ifndef TRANSLATOR_X64
+#include "a64.h"
+#endif
 #include "translate.h"
 
 namespace translator {
@@ -71,9 +73,47 @@ std::map<std::string, u32> find_classes(const Image &img) {
 struct Piece {
     u32 first = 0, count = 0;  // functions (Program::keys)
     Code code;
-    u64 at = 0;  // in words
+    u64 at = 0;  // in units (a word; a byte in x86-64 code)
 };
 
+#ifdef TRANSLATOR_X64
+// Where everything goes in x86-64 code, whose calls reach 2 GB: the pieces, then the code the runtime comes in through
+struct Writer {
+    Program &p;
+    std::vector<Piece> &pieces;
+    std::vector<u64> start;  // by function
+    Piece enter;
+    u64 words = 0;
+
+    Writer(Program &p, std::vector<Piece> &pieces) : p(p), pieces(pieces) {}
+
+    void place() {
+        start.assign(p.keys.size(), 0);
+        for (Piece &c : pieces) {
+            c.at = words = up(words, 16);
+            for (u32 f = 0; f < c.count; f++) start[c.first + f] = words + c.code.start[f];
+            words += c.code.text.size();
+        }
+        emit_enter(enter.code);
+        enter.at = words = up(words, 16);
+        words += enter.code.text.size();
+    }
+    void resolve(Piece &c, const std::map<u32, u64> &got, u64 imports) const {
+        for (const Ref &r : c.code.refs) {
+            u64 to = 0;
+            switch (r.kind) {
+            case Ref::FUNC: to = start[p.index(r.to)]; break;
+            case Ref::ENTRY: to = start[p.index(r.to)] - ENTRY_SIZE; break;
+            case Ref::RUNTIME: to = imports + 8 * r.to; break;
+            case Ref::SLOT: to = got.at(r.to); break;
+            case Ref::ENTER: to = enter.at; break;
+            }
+            const u32 d = to - (c.at + r.at + 4);
+            memcpy(&c.code.text[r.at], &d, 4);
+        }
+    }
+};
+#else
 // what follows every so many pieces: the runtime's functions, and jumps to the functions a bl can't reach (128 MB)
 struct Island {
     std::vector<u32> far;  // functions (by number), sorted
@@ -164,6 +204,7 @@ struct Writer {
         return out;
     }
 };
+#endif
 
 // 8-byte addresses to fix on load (DT_RELR): sorted places in, an address and bitmaps of the 63 words after it out
 std::vector<u64> relr(const std::vector<u64> &at) {
@@ -197,7 +238,8 @@ struct Bytes {
 
 bool translate(const Source &src, const std::string &out, const Options &opt, Report &report, std::string &why) {
     using game_module::Header, game_module::Table;
-    static_assert(sizeof(Table) == 14 * 8);
+    constexpr u32 TABLE = sizeof(Table) / 8, PLACES = TABLE - 2;  // (its words, and the one g_mem's place is in)
+    static_assert(PLACES == 7 + IMPORTS);
     const auto now = [] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     const auto progress = [&](int percent) {
         if (opt.progress) opt.progress->store(percent);
@@ -245,7 +287,7 @@ bool translate(const Source &src, const std::string &out, const Options &opt, Re
 
     Writer m(p, pieces);
     m.place();
-    const u64 text_size = up(m.words * 4, 0x1000);
+    const u64 text_size = up(m.words * sizeof(Unit), 0x1000);
     const std::map<std::string, u32> classes = find_classes(p.img);
 
     std::vector<Code::Entry> entries;  // what the table has: not the functions left to the interpreter, which the runtime must not find
@@ -269,9 +311,18 @@ bool translate(const Source &src, const std::string &out, const Options &opt, Re
     std::vector<u64> module_names;
     for (const Cro &c : mods) module_names.push_back(ro.add(c.name.c_str(), c.name.size() + 1, 1));
     std::map<u32, u64> got = {{G_MEM, 0}, {PREEMPT_FLAG, 0}};  // what the module keeps the address of (Ref::to)
+#ifndef TRANSLATOR_X64
     for (const Piece &c : pieces)
         for (const Ref &r : c.code.refs)
             if (r.kind == Ref::GOT_PAGE) got[r.to] = 0;
+#else
+    // How Windows goes back through the code's frames (a thread that ends, the game's longjmp): the text's, all of them 0x28 bytes, and
+    // emit_enter's. Three words each: where from, where to, and the record
+    static constexpr u8 frame[] = {1, 4, 1, 0, 4, 0x42, 0, 0}, enter_frame[] = {1, 7, 4, 0, 7, 0x32, 3, 0x70, 2, 0x60, 1, 0x30};
+    const u32 frame_at = ro.add(frame, sizeof frame), enter_frame_at = ro.add(enter_frame, sizeof enter_frame), enter_at = m.enter.at;
+    const u32 unwind[] = {0, enter_at, frame_at, enter_at, (u32)m.words, enter_frame_at};
+    const u64 unwind_at = ro.add(unwind, sizeof unwind);
+#endif
     // (the number of addresses to fix, and so where the written part begins, doesn't depend on where they are but for the words' places
     // in their bitmaps: the written part is put after room for the worst case)
     const size_t pointers = entries.size() + classes.size() + mods.size() + got.size() + 7;
@@ -295,7 +346,7 @@ bool translate(const Source &src, const std::string &out, const Options &opt, Re
     auto pointer = [&](u64 at) { fix.push_back(at); };
     std::vector<Entry> es;
     es.reserve(entries.size());
-    for (const Code::Entry &x : entries) es.push_back({x.addr, 0, m.start[x.function] * 4, x.number, 0});
+    for (const Code::Entry &x : entries) es.push_back({x.addr, 0, m.start[x.function] * sizeof(Unit) - ENTRY_SIZE, x.number, 0});
     const u64 entries_at = data.add(es.data(), es.size() * sizeof(Entry));
     for (size_t k = 0; k < es.size(); k++) pointer(entries_at + k * sizeof(Entry) + 8);
     std::vector<Class> cs;
@@ -308,14 +359,14 @@ bool translate(const Source &src, const std::string &out, const Options &opt, Re
     for (size_t k = 0; k < slots.size(); k++) pointer(slots_at + k * sizeof(Slot));
     for (auto &[to, at] : got) {
         const bool function = to != G_MEM && to != PREEMPT_FLAG;
-        const u64 v = function ? m.start[p.index(to)] * 4 : 0;
+        const u64 v = function ? m.start[p.index(to)] * sizeof(Unit) : 0;
         at = data.add(&v, 8);
         if (function) pointer(at);
     }
-    u64 table[14] = {entries_at, counts_at, 0, 0, cs.empty() ? 0 : classes_at, cs.empty() ? 0 : counts_at + 4, 0};
+    u64 table[TABLE] = {entries_at, counts_at, 0, 0, cs.empty() ? 0 : classes_at, cs.empty() ? 0 : counts_at + 4, 0};
     if (!mods.empty()) table[2] = slots_at, table[3] = counts_at + 8;
     if (p.cros.has_static) table[6] = counts_at + 12;
-    table[12] = got[G_MEM], table[13] = got[PREEMPT_FLAG];
+    table[PLACES] = got[G_MEM], table[PLACES + 1] = got[PREEMPT_FLAG];
     const u64 table_at = data.add(table, sizeof table);
     for (u32 k = 0; k < 7; k++)
         if (table[k]) pointer(table_at + 8 * k);
@@ -327,6 +378,9 @@ bool translate(const Source &src, const std::string &out, const Options &opt, Re
     memcpy(h.magic, "3DSNXMOD", 8);
     h.version = game_module::k_version, h.interface_hash = opt.interface_hash, h.translator = k_translator;
     h.text_size = text_size, h.data_at = data_at, h.image_size = data.end(), h.relr_at = relr_at, h.relr_size = fixes.size() * 8;
+#ifdef TRANSLATOR_X64
+    h.unwind_at = unwind_at;
+#endif
     h.table_at = table_at, h.code_size = src.code_size, h.code_hash = game_module::fnv(src.code, src.code_size);
 
     const std::string tmp = out + ".tmp";
@@ -340,9 +394,23 @@ bool translate(const Source &src, const std::string &out, const Options &opt, Re
     memcpy(first.data(), &h, sizeof h);
     put(first.data(), first.size());
     auto fill = [&](u64 to) {  // (in the text's words)
+#ifdef TRANSLATOR_X64
+        static constexpr u32 nops[4] = {0xCCCCCCCC, 0xCCCCCCCC, 0xCCCCCCCC, 0xCCCCCCCC};  // (int3)
+#else
         static constexpr u32 nops[4] = {a64::NOP, a64::NOP, a64::NOP, a64::NOP};
-        while (written < 0x1000 + to * 4) put(nops, std::min<u64>(sizeof nops, 0x1000 + to * 4 - written));
+#endif
+        while (written < 0x1000 + to * sizeof(Unit)) put(nops, std::min<u64>(sizeof nops, 0x1000 + to * sizeof(Unit) - written));
     };
+#ifdef TRANSLATOR_X64
+    auto place = [&](Piece &c) {
+        m.resolve(c, got, table_at + 7 * 8);
+        fill(c.at);
+        put(c.code.text.data(), c.code.text.size());
+        c.code = {};
+    };
+    for (size_t k = 0; k < pieces.size() && ok; k++) place(pieces[k]), progress(90 + 9 * (k + 1) / pieces.size());
+    place(m.enter);
+#else
     for (size_t k = 0; k < pieces.size() && ok; k++) {
         Piece &c = pieces[k];
         m.resolve(c, m.island_of[k], got);
@@ -354,7 +422,8 @@ bool translate(const Source &src, const std::string &out, const Options &opt, Re
         put(w.data(), w.size() * 4);
         progress(90 + 9 * (k + 1) / pieces.size());
     }
-    fill(text_size / 4);
+#endif
+    fill(text_size / sizeof(Unit));
     put(ro.data.data(), ro.data.size());
     put(data.data.data(), data.data.size());
     ok = !fclose(f) && ok;

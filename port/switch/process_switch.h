@@ -29,7 +29,7 @@ inline void say(const char *when) {
             (unsigned long long)(total >> 20), have ? (long long)threads : -1ll, place);
 }
 inline void start() {
-    const char *const path = "sdmc:/3ds-nx/process.txt";
+    const char *const path = CARD "/3ds-nx/process.txt";
     u64 pid = 0;
     unsigned long long was = 0;
     int n = 0;

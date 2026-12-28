@@ -1,4 +1,4 @@
-#if defined(RECOMP_UNIVERSAL) || defined(TRANSLATOR_PC)
+#if (defined(RECOMP_UNIVERSAL) || defined(TRANSLATOR_PC)) && !defined(TRANSLATOR_X64)
 #include "emit.h"
 
 #include <algorithm>

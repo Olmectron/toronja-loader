@@ -1,8 +1,10 @@
 // The game card: its data, read with the commands a game sends once it runs (direct boot leaves the card in its last mode, where
 // command B7 reads 512 bytes and B8 gives the chip ID), and the save memory behind the card's SPI (EEPROM or flash).
-#include "ds.h"
+#include "dsi.h"
 
 #include <stdio.h>
+
+#include <algorithm>
 
 namespace ds {
 
@@ -89,15 +91,17 @@ u32 cart_read_data(Ds &d, Cpu &c) {
 
 // ---------------------------------------------------------------- save memory
 // What chip a card carries is written nowhere in it, so the game's own commands tell: after the command come 1, 2 or 3 address bytes
-// and then the data, which the games move in multiples of 4. Until one settles it, the memory reads as blank.
+// and then the data. Most games begin by reading one byte at address 0 to see that the card answers, so the length of that first read
+// says how many address bytes there are; the others move their data in multiples of 4. Until one settles it, the memory reads as blank.
 static const u32 KIND_SIZE[4] = {0, 0x200, 0x10000, 0x40000};
 
 static void save_become(Ds &d, int kind) {
     if (kind == d.save_kind && !d.save.empty()) return;
     log("[save] %s%s\n", kind == 1 ? "a 512-byte EEPROM" : kind == 2 ? "an EEPROM with 2-byte addresses" : "a flash, or an EEPROM with 3-byte addresses",
-        d.save.empty() ? "" : ": the file was of another kind, begun again");
+        d.save.empty() ? "" : d.save.size() > KIND_SIZE[kind] ? ": the file is longer, its beginning is used" : ": the file was of another kind, begun again");
     d.save_kind = kind;
-    d.save.assign(KIND_SIZE[kind], 0xff);
+    if (d.save.size() > KIND_SIZE[kind]) d.save.resize(KIND_SIZE[kind]);  // (some programs keep every game's save in a file of 512 KB)
+    else d.save.assign(KIND_SIZE[kind], 0xff);
 }
 
 static void save_open(Ds &d) {
@@ -134,6 +138,7 @@ static void save_open(Ds &d) {
 }
 
 void save_flush(Ds &d) {
+    if (d.dsi) dsi_saves_flush(d);
     if (!d.save_dirty || d.save_path.empty()) return;
     // Beside the save first, and in its place only once it is whole: on a full card, writing over it left an empty file.
     const std::string part = d.save_path + ".new", old = d.save_path + ".old";
@@ -169,7 +174,8 @@ static void save_command(Ds &d) {
     const std::vector<u8> &b = d.save_bytes;  // (what came after the command)
     const bool moves = cmd == 0x03 || cmd == 0x02 || cmd == 0x0a;
     if (!d.save_sure) {
-        const int n = cmd == 0xd8 || cmd == 0xdb || cmd == 0x9f ? 3 : moves && b.size() > 3 && (b.size() & 3) ? (int)(b.size() & 3) : 0;
+        const bool first = cmd == 0x03 && b.size() >= 2 && b.size() <= 4 && std::all_of(b.begin(), b.end(), [](u8 v) { return !v; });
+        const int n = cmd == 0xd8 || cmd == 0xdb || cmd == 0x9f ? 3 : first ? (int)b.size() - 1 : moves && b.size() > 3 && (b.size() & 3) ? (int)(b.size() & 3) : 0;
         if (n) save_become(d, n), d.save_sure = true;
     }
     if (cmd == 0x06) d.save_wen = true;
@@ -200,6 +206,7 @@ static void save_command(Ds &d) {
 }
 
 void cart_spi_write(Ds &d, u8 v) {
+    if (d.dsi) return (void)(d.auxspidata = 0xff);  // (a DSi's own game has no card)
     save_open(d);
     const bool hold = d.auxspicnt & 0x40;
     u8 out = 0xff;

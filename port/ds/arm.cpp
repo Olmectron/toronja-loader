@@ -876,7 +876,7 @@ void cpu_run(Cpu &c) {
                 c.idle_pc = c.r[15], c.idle_hash = h, c.idle_writes = c.writes;
             }
         }
-        const s64 cost = c.arm9 ? 16 : 32;
+        const s64 cost = cost_of(c, 16);
         c.budget -= cost;
         c.cycles += cost;
     }

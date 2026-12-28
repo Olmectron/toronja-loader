@@ -25,6 +25,7 @@ Result __real_condvarWaitTimeout(CondVar *c, Mutex *m, u64 timeout);
 Result __real_svcWaitSynchronization(s32 *index, const Handle *handles, s32 count, u64 timeout);
 void __real_svcSleepThread(s64 ns);
 void NX_NORETURN __real___nx_exit(Result rc, LoaderReturnFn back);
+Result __real_viOpenDisplay(const char *name, ViDisplay *display);
 }
 
 namespace {
@@ -140,6 +141,19 @@ void __wrap_svcSleepThread(s64 ns) {
     if (must_end()) end_this();
     __real_svcSleepThread(ns);
 }
+}
+
+// The console opens a display once in a process, and libnx has it open for its window: asked for again, "already open" (0x1272, a Switch 1),
+// which the emulators don't say. So who asks for the same one gets the one there is: frontend_switch.cpp hears the display's VBlanks with it.
+extern "C" Result __wrap_viOpenDisplay(const char *name, ViDisplay *display) {
+    static ViDisplay one;
+    if (one.initialized && !strcmp(one.display_name.data, name)) {
+        *display = one;
+        return 0;
+    }
+    const Result rc = __real_viOpenDisplay(name, display);
+    if (R_SUCCEEDED(rc) && !one.initialized) one = *display;
+    return rc;
 }
 
 // The last thing libnx does here: back to the loader. The next program's C library takes memory that its heap gives for the first time

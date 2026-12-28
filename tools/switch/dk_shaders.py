@@ -369,8 +369,10 @@ def cmd_fixed(_args):
     work = tempfile.mkdtemp(prefix='dksh_').replace('\\', '/')
     try:
         exe = f'{work}/fixed_shaders{EXE}'
+        import filter_texts
+        filter_texts.write(work)
         rt = f'{ROOT}/third_party/3dsrecomp/runtime'
-        r = host_compiler()(['-std=gnu++20', '-O1', '-w', f'-I{ROOT}/port/wiiu', f'-I{ROOT}/port/switch', f'-I{rt}', f'-I{rt}/gpu', f'-I{ROOT}/port',
+        r = host_compiler()(['-std=gnu++20', '-O1', '-w', f'-I{ROOT}/port/wiiu', f'-I{ROOT}/port/switch', f'-I{rt}', f'-I{rt}/gpu', f'-I{ROOT}/port', f'-I{work}',
                              f'{ROOT}/tools/switch/fixed_shaders.cpp', f'{ROOT}/port/wiiu/shadergen.cpp', f'{ROOT}/port/wiiu/shaderkeys.cpp', '-o', exe], work)
         if r.returncode or not os.path.exists(exe):
             sys.exit('fixed_shaders.cpp did not build:\n' + r.stdout[-3000:])
@@ -448,9 +450,11 @@ def cached_tool_locked(name, args, work, h):
 
 def build_fixed_tool(work):
     """tools/switch/fixed_shaders.cpp, built for this PC. Returns its path"""
+    import filter_texts
+    filter_texts.write(TOOLS_CACHE.replace('\\', '/') + '/filters')
     rt = f'{ROOT}/third_party/3dsrecomp/runtime'
     return cached_tool('fixed_shaders', ['-std=gnu++20', '-O1', '-w', f'-I{ROOT}/port/wiiu', f'-I{ROOT}/port/switch', f'-I{rt}', f'-I{rt}/gpu',
-                                         f'-I{ROOT}/port', f'{ROOT}/tools/switch/fixed_shaders.cpp', f'{ROOT}/port/wiiu/shadergen.cpp',
+                                         f'-I{ROOT}/port', f'-I{TOOLS_CACHE}/filters'.replace('\\', '/'), f'{ROOT}/tools/switch/fixed_shaders.cpp', f'{ROOT}/port/wiiu/shadergen.cpp',
                                          f'{ROOT}/port/wiiu/shaderkeys.cpp'], work)
 
 

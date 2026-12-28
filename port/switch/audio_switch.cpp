@@ -29,11 +29,12 @@ bool started;
 AudioOutBuffer bufs[NBUF];
 s16 *bufmem[NBUF];
 u32 out_rate = 48000;
+std::atomic<u32> in_rate{IN_RATE * 256};  // (switch_sound_rate; 1/256 Hz)
 u64 phase;  // input position in 16.16 fixed point, relative to rd
 std::atomic<u32> underruns{0};  // buffers that ran out of sound (the watchdog's count)
 
 void fill(s16 *out) {
-    const u64 step = ((u64)IN_RATE << 16) / out_rate;
+    const u64 step = ((u64)in_rate.load(std::memory_order_relaxed) << 8) / out_rate;
     u32 r = rd.load(std::memory_order_acquire);
     const u32 w = wr.load(std::memory_order_acquire);
     u32 avail = w - r;
@@ -78,6 +79,9 @@ void feeder() {
     }
 }
 }  // namespace
+
+// the sound made this many times faster (the 3DS's 59.83 VBlanks a second at the display's 60)
+void switch_sound_rate(double times) { in_rate = (u32)(IN_RATE * 256 * times + 0.5); }
 
 u32 switch_audio_underruns() { return underruns.exchange(0); }
 

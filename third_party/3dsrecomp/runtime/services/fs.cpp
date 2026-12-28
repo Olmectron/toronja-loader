@@ -10,12 +10,14 @@
 #include <chrono>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 
 #include "../cloud.h"
 #include "../loader.h"
 #include "../patch.h"
 #include "../service.h"
+#include "../trace.h"
 #include "services.h"
 
 namespace stacks {
@@ -193,8 +195,8 @@ static std::string system_archive_path(u64 tid) {
     return "";  // the others are relative to the working directory, which on the console is the SD card
 #endif
     for (std::string dir : {g_game.dir + "/../system_archives/", g_game.dir + "/system_archives/", std::string("system_archives/")
-#ifdef __SWITCH__
-                            , std::string("sdmc:/3ds-nx/system_archives/")  // (one set for every game: the NRO with no game inside)
+#if defined(__SWITCH__) || defined(TORONJA_DESKTOP)
+                            , std::string(CARD "/3ds-nx/system_archives/")  // (one set for every game: the NRO with no game inside)
 #endif
 #ifdef RECOMP_SOURCE_DIR
                             , std::string(RECOMP_SOURCE_DIR "/system_archives/")
@@ -202,14 +204,14 @@ static std::string system_archive_path(u64 tid) {
          }) {
         if (fsys::exists(dir + name)) return dir + name;
     }
-#if defined(__SWITCH__) && defined(RECOMP_UNIVERSAL)
+#if (defined(__SWITCH__) || defined(TORONJA_DESKTOP)) && defined(RECOMP_UNIVERSAL)
     // The NRO with no game inside, on a card without the 3DS's own: the open stand-in (port/direct/system_files.cpp writes them), so
     // that a game asking for the font or the Mii data goes on instead of stopping. The fonts of the other regions get the one there is
     {
         u64 as = tid;
         if (tid == 0x0004009B00014102ull || tid == 0x0004009B00014202ull || tid == 0x0004009B00014302ull) as = 0x0004009B00014002ull;
         snprintf(name, sizeof name, "%016llx.romfs", (unsigned long long)as);
-        const std::string open = std::string("sdmc:/3ds-nx/system_archives/open/") + name;
+        const std::string open = std::string(CARD "/3ds-nx/system_archives/open/") + name;
         if (fsys::exists(open)) {
             static u64 said[8];
             static int count;
@@ -351,6 +353,54 @@ static void romfs_overlay(std::vector<RomfsExtra> &extra, const std::vector<Romf
             if (p.at + i >= pos && p.at + i < pos + (u64)std::max<s64>(n, 0)) w8(dst + (u32)(p.at + i - pos), p.bytes[i]);
 }
 
+#ifndef __WIIU__  // (there the image is read past the system's own cache: direct_read)
+// Small reads of the image go through its last 64 KB pieces, the 48 read last (3 MB). A game that changes from one part of its world to
+// the next opens the same sixteen files of a few hundred bytes each time, all of them within 130 KB: sixteen trips to the card, half a
+// millisecond or more each on a console, that the picture waits for; and a stream of sound comes 16 KB at a time.
+// here: only what is in memory, and nothing waited for (-1: not all of it is)
+static ssize_t near_pread(u8 *to, size_t n, u64 at, bool here = false) {
+    constexpr size_t k_piece = 0x10000, k_pieces = 48;
+    struct Piece {
+        u64 at = ~0ull, used = 0;
+        size_t have = 0;
+        std::unique_ptr<u8[]> bytes;
+    };
+    static std::mutex m;
+    static Piece pieces[k_pieces];
+    static u64 uses;
+    std::unique_lock<std::mutex> lk(m, std::defer_lock);
+    if (here && !lk.try_lock()) return -1;
+    if (!here) lk.lock();
+    size_t done = 0;
+    while (done < n) {
+        const u64 piece = (at + done) & ~(u64)(k_piece - 1);
+        Piece *p = nullptr, *oldest = pieces;
+        for (Piece &x : pieces) {
+            if (x.at == piece) p = &x;
+            if (x.used < oldest->used) oldest = &x;
+        }
+        if (!p) {
+            if (here) return -1;
+            p = oldest;
+            if (!p->bytes) p->bytes.reset(new (std::nothrow) u8[k_piece]);
+            p->at = ~0ull;
+            if (!p->bytes) return done ? (ssize_t)done : image_pread(romfs_fd, to, n, (off_t)at);
+            const ssize_t got = image_pread(romfs_fd, p->bytes.get(), k_piece, (off_t)piece);
+            if (got <= 0) return done ? (ssize_t)done : got;
+            p->at = piece, p->have = (size_t)got;
+        }
+        p->used = ++uses;
+        const size_t from = (size_t)(at + done - piece);
+        if (from >= p->have) break;
+        const size_t some = std::min(n - done, p->have - from);
+        memcpy(to + done, p->bytes.get() + from, some);
+        done += some;
+        if (p->have < k_piece) break;  // (the image's end)
+    }
+    return (ssize_t)done;
+}
+#endif
+
 // A read of the game's RomFS at pos, as the game sees it
 static s64 romfs_read(u32 dst, u64 len, u64 pos) {
     s64 front = 0;
@@ -365,10 +415,22 @@ static s64 romfs_read(u32 dst, u64 len, u64 pos) {
 #ifdef __WIIU__
     if (wiiu::direct_read(gptr(dst), (u32)len, pos)) n = (s64)len;
     else
+#else
+    if (len <= 0x4000) n = near_pread((u8 *)gptr(dst), (size_t)len, pos);
+    else
 #endif
         n = image_pread(romfs_fd, gptr(dst), (size_t)len, (off_t)pos);
     romfs_overlay(romfs_extra, romfs_patches, dst, (u32)len, pos, n);
     return n < 0 ? n : front + n;
+}
+
+// The same without leaving the CPU to the game's other threads: nothing to read, or a small piece that is in memory. False: not so
+static bool romfs_read_now(u32 dst, u64 len, u64 pos, s64 &n) {
+    if (!len) return n = 0, true;
+#ifndef __WIIU__
+    if (len <= 0x4000 && romfs_front.empty() && romfs_extra.empty() && romfs_patches.empty()) return (n = near_pread((u8 *)gptr(dst), (size_t)len, pos, true)) >= 0;
+#endif
+    return false;
 }
 
 // the file at metadata entry `entry` of an image served from a host file: its data at `end` (past the image), `end` moved past it
@@ -861,6 +923,11 @@ static void log_romfs_read(u64 off) {
 // Fast loads (fs_set_fast_loads, the game's option): 0 as on a 3DS; 1 and 2 the time per byte a half and a quarter of it; 3 only
 // the least a read takes (0.66 ms), whatever its size. A read still takes some time in each, so a game that sets up for a load's
 // end after starting it is still in time.
+// The game's main thread is another matter: what it waits for here nobody sets up meanwhile, and its picture waits with it. A game that walks
+// from one part of its world to the next makes thirty reads of a few bytes in a row in one frame of it: 0.66 ms each, two pictures lost
+// at every one of those places with everything else idle (the user's video, 2026-12-28). So a small read of its own ends when it ends, and
+// with fast loads any does.
+constexpr u32 k_small_read = 0x4000;
 static std::atomic<int> fast_loads{0};
 static std::atomic<u64> romfs_bytes{0}, romfs_waited_ns{0};
 void fs_set_fast_loads(int level) { fast_loads = level < 0 ? 0 : level > 3 ? 3 : level; }
@@ -871,6 +938,7 @@ static void romfs_read_delay(IPC &ipc, u32 len, u64 spent_ns) {
     const u64 per_byte = level >= 3 ? 0 : (u64)len * 94 >> level;
     const u64 on_a_3ds = std::max<u64>(per_byte + 582778, 663124);
     romfs_bytes += len;
+    if (current_thread()->id == 1 && (level || len <= k_small_read)) return;
     if (on && spent_ns < on_a_3ds) romfs_waited_ns += on_a_3ds - spent_ns, sleep_current(on_a_3ds - spent_ns, *ipc.lk);
 }
 
@@ -951,7 +1019,7 @@ struct FileSession : Service {
             s64 n;
             // Storage can take a long time to answer: the game's other threads run meanwhile, as they do on a 3DS (run_blocked)
             const auto began = std::chrono::steady_clock::now();
-            run_blocked(*ipc.lk, [&] {
+            if (!romfs || !romfs_read_now(dst, off >= size ? 0 : std::min<u64>(len, size - off), base + off, n)) run_blocked(*ipc.lk, [&] {
             if (romfs) {
                 FsIo io(0x0802);
                 if (base + off >= romfs_front.size()) log_romfs_read(base + off - romfs_shift);
@@ -973,6 +1041,17 @@ struct FileSession : Service {
             }
             });
             const u64 spent_ns = (u64)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - began).count();
+            if (trace::on.load(std::memory_order_relaxed)) {
+                trace::add(trace::FILE_READ, romfs, len, trace::now() - spent_ns, trace::now());
+                static u32 told;
+                if (romfs && told < 6000) {
+                    const u64 at = base + off - romfs_shift;
+                    const auto it = std::upper_bound(romfs_index.begin(), romfs_index.end(), at, [](u64 v, const RomfsFile &f) { return v < f.off; });
+                    told++;
+                    LOG("[read] t%u %llx+%x %llu us %s +%llx\n", current_thread()->id, (unsigned long long)at, len, (unsigned long long)spent_ns / 1000,
+                        it == romfs_index.begin() ? "(tables)" : (it - 1)->path.c_str(), it == romfs_index.begin() ? 0ull : (unsigned long long)(at - (it - 1)->off));
+                }
+            }
             if (n < 0) n = 0;
             if (g_verbose >= 2) LOG("[fs] read %s off %llx len %x -> %lld\n", romfs ? "romfs" : path.c_str(), (unsigned long long)off, len, (long long)n);
             ipc.ok(2, 2);

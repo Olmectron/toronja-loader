@@ -49,6 +49,8 @@ __attribute__((weak)) size_t scan(uint32_t, Found *, size_t) { return 0; }
 __attribute__((weak)) bool join(const Found &, uint32_t *) { return false; }
 __attribute__((weak)) void leave() {}
 __attribute__((weak)) bool send(uint32_t, const uint8_t *, size_t) { return false; }
+__attribute__((weak)) int began() { return 0; }
+__attribute__((weak)) const char *began_words() { return ""; }
 }  // namespace localplay
 
 namespace kernel {

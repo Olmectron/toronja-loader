@@ -1,12 +1,17 @@
 // The two 2D engines, a line at a time: four backgrounds (text, affine, extended: 16-bit maps or bitmaps), the sprites, windows,
 // blending and the master brightness. Engine A can take the 3D picture as its BG0 and show VRAM directly.
+#include "beyond2d.h"
 #include "ds.h"
 
 #include <algorithm>
+#include <cstring>
+#include <iterator>
+#include <optional>
 
 namespace ds {
 
 namespace {
+
 
 struct Engine {
     const Frame2D *d;
@@ -77,7 +82,14 @@ static u16 ext_pal(Engine &e, int slot, int pal, int idx) {
     return v;
 }
 
-static void text_bg(Engine &e, int n, int line, u32 *out) {
+// ---------------------------------------------------------------- what a flat game showed before, past its screens' edges (beyond2d.h)
+beyond2d::Beyond &memory_of(bool a) {
+    static beyond2d::Beyond of[2];
+    return of[a ? 0 : 1];
+}
+
+// (x0 to x1: the screen's 256 pixels, or some of those past its sides, where its map goes on or begins again)
+static void text_bg(Engine &e, int n, int line, u32 *out, int x0 = 0, int x1 = 256) {
     const u16 cnt = e.rd16(0x08 + n * 2);
     const int hofs = e.rd16(0x10 + n * 4) & 0x1ff, vofs = e.rd16(0x12 + n * 4) & 0x1ff;
     const int size = cnt >> 14;
@@ -90,8 +102,8 @@ static void text_bg(Engine &e, int n, int line, u32 *out) {
     const int y = (line + vofs) & (h - 1);
     const int ty = y >> 3, fy = y & 7;
     // a tile at a time: its map entry, its row of pixels and its palette found once for up to 8 pixels
-    int sx = hofs & (w - 1);
-    for (int x = 0; x < 256;) {
+    int sx = (hofs + x0) & (w - 1);
+    for (int x = x0; x < x1;) {
         const int tx = sx >> 3;
         u32 blk = 0;
         if (tx >= 32) blk += 1;
@@ -101,7 +113,7 @@ static void text_bg(Engine &e, int n, int line, u32 *out) {
         const bool hflip = te & 0x400;
         const u32 tile = te & 0x3ff;
         int px = sx & 7;
-        const int n_here = std::min(8 - px, 256 - x);
+        const int n_here = std::min(8 - px, x1 - x);
         if (c256) {
             const u8 *row = e.bgp(char_base + tile * 64 + py * 8);
             const u16 *pal = e.bgpal;
@@ -224,17 +236,19 @@ static void affine_bg(Engine &e, int n, int line, u32 *out, int kind) {
     (void)line;
 }
 
-// sprites of a line: colour with flags, priority, and the OBJ window
-static void sprites(Engine &e, int line, u32 *col, u8 *prio, u8 *win) {
-    for (int x = 0; x < 256; x++) col[x] = 0, prio[x] = 4, win[x] = 0;
-    if (!(e.dispcnt & 0x1000)) return;
+// sprites of a line: colour with flags, priority, and the OBJ window. more: the pixels wanted past each side too, and lines that aren't the
+// screen's: there, what is left of the sprites its edges cut (a game puts away beyond them those it doesn't want seen)
+// on: the sprites with something on this line, a bit each (Share2D). True if there is any (col, prio: read where col isn't 0)
+static bool sprites(Engine &e, int line, u32 *col, u32 *prio, u8 *win, int more, bool past, const u64 on[2]) {
+    memset(col - more, 0, (256 + 2 * more) * 4), memset(win - more, 0, 256 + 2 * more);
+    if (!(e.dispcnt & 0x1000) || !(on[0] | on[1])) return false;
     const bool map1d = e.dispcnt & 0x10;
     const u32 bnd = 32u << ((e.dispcnt >> 20) & 3);
     const bool extpal = (e.dispcnt >> 31) & 1;
-    for (int i = 127; i >= 0; i--) {  // (drawn so the lowest number ends on top among equal priorities: see below)
-        (void)i;
-    }
-    for (int i = 0; i < 128; i++) {
+    u64 left[2] = {on[0], on[1]};
+    while (left[0] | left[1]) {  // (by number: of equal priorities the lowest stays on top)
+        const int half = left[0] ? 0 : 1, i = half * 64 + __builtin_ctzll(left[half]);
+        left[half] &= left[half] - 1;
         const u8 *o = e.oam + i * 8;
         const u16 a0 = o[0] | o[1] << 8, a1 = o[2] | o[3] << 8, a2 = o[4] | o[5] << 8;
         const bool rs = a0 & 0x100;
@@ -252,6 +266,7 @@ static void sprites(Engine &e, int line, u32 *col, u8 *prio, u8 *win) {
         if (line < y || line >= y + bh) continue;
         int x0 = a1 & 0x1ff;
         if (x0 >= 256) x0 -= 512;
+        if (past && (x0 + bw <= 0 || y >= 192 || y + bh <= 0)) continue;
         const int pr = (a2 >> 10) & 3;
         const bool c256 = a0 & 0x2000;
         const u32 tile = a2 & 0x3ff;
@@ -264,7 +279,7 @@ static void sprites(Engine &e, int line, u32 *col, u8 *prio, u8 *win) {
         const int iy = line - y;
         for (int bx = 0; bx < bw; bx++) {
             const int sx = x0 + bx;
-            if (sx < 0 || sx >= 256) continue;
+            if (sx < -more || sx >= 256 + more) continue;
             int tx, ty;
             if (rs) {
                 const int cx = bx - bw / 2, cy = iy - bh / 2;
@@ -317,12 +332,23 @@ static void sprites(Engine &e, int line, u32 *col, u8 *prio, u8 *win) {
                 win[sx] = 1;
                 continue;
             }
-            if (pr < prio[sx] || !col[sx]) {
-                if (col[sx] && pr >= prio[sx]) continue;
-                col[sx] = c;
-                prio[sx] = (u8)pr;
-            }
+            if (!col[sx] || (u32)pr < prio[sx]) col[sx] = c, prio[sx] = (u32)pr;
         }
+    }
+    return true;
+}
+// the sprites of each line, from the first past the top edge to the last past the bottom one, a bit each
+static void sprite_lines(const u8 *oam, u64 (*on)[2]) {
+    memset(on, 0, (192 + 2 * k_around_y) * sizeof *on);
+    for (int i = 0; i < 128; i++) {
+        const u16 a0 = oam[i * 8] | oam[i * 8 + 1] << 8, a1 = oam[i * 8 + 2] | oam[i * 8 + 3] << 8;
+        const bool rs = a0 & 0x100;
+        if (!rs && (a0 & 0x200)) continue;
+        static const u8 k_tall[4][4] = {{8, 16, 32, 64}, {8, 8, 16, 32}, {16, 32, 32, 64}, {0, 0, 0, 0}};
+        const int h = k_tall[a0 >> 14][a1 >> 14] << (rs && (a0 & 0x200) ? 1 : 0);
+        int y = a0 & 0xff;
+        if (y + h > 256) y -= 256;
+        for (int l = std::max(y, -k_around_y); l < std::min(y + h, 192 + k_around_y); l++) on[l + k_around_y][i >> 6] |= 1ull << (i & 63);
     }
 }
 
@@ -385,16 +411,20 @@ static inline u4 scale4(u4 c, u4 k) {
     return ((((c >> 16) & 255u) * k) >> 4) << 16 | ((((c >> 8) & 255u) * k) >> 4) << 8 | ((c & 255u) * k) >> 4;
 }
 
+constexpr int k_wide = 256 + 2 * k_around_x;  // a line's pixels at most (a multiple of 4, as what is past each side)
+struct Layer {
+    const u32 *c;    // its pixels
+    const u32 *own;  // the 3D's: each pixel's colour and alpha (0: none there)
+    int prio;        // the sprites': those of this priority (-1: another layer)
+    u32 id;          // as BLDCNT and the windows count them: 0 to 3 the backgrounds, 4 the sprites (5 the colour behind everything)
+};
 struct Layers {
-    const int *order;  // front to back: a background, or -1 - p for the sprites of priority p
+    int n_px;            // the line's pixels: 256, or with those past its sides
     int n;
-    const u32 (*bg)[256];
-    const u32 *objc;
-    const u8 *objp;
-    const u32 *vis;
-    const u32 *bg3d;   // the 3D picture as BG0 (null: none)
-    int x0, x1;        // (a GPU's: where it may be)
-    bool gpu;          // (its pixels aren't known: there, opaque)
+    const Layer *layer;  // front to back
+    const u32 *objp;     // the sprites' priorities
+    const u32 *vis;      // the layers each pixel lets through (null: every one, as without windows)
+    bool gpu;            // the 3D's colours aren't known: a GPU draws it
 };
 struct Mixing {
     u16 bldcnt;
@@ -403,114 +433,97 @@ struct Mixing {
     bool semi;  // see-through sprites on the line
 };
 
-// A line's colours (BGR888) from the top two layers of each pixel. code and aux (or null): how the 3D takes part (mix_code); true if it
-// does anywhere. with3d false: as if there were no 3D.
-static bool compose(const Layers &L, const Mixing &m, bool with3d, u32 *out, u32 *code, u32 *aux) {
-    alignas(16) static thread_local u32 tc[256], t3[256], tl[256], sc[256], s3[256], sl[256], cur[256];
-    with3d = with3d && L.bg3d;
-    const bool two = m.semi || m.effect == 1 || with3d;  // (else what is under the top layer makes no difference)
-    const u32 back = m.backdrop | OPAQUE;
-    for (int x = 0; x < 256; x++) tc[x] = back, tl[x] = 5;
-    for (int x = 0; x < 256; x++) t3[x] = 0;
-    if (two) {
-        for (int x = 0; x < 256; x++) sc[x] = back, sl[x] = 5;
-        for (int x = 0; x < 256; x++) s3[x] = 0;
-    }
-    // each layer over those behind it: what was on top goes under
-    auto over = [&](const u32 *c, const u32 *c3, u32 l) {
-        const u4 bit = u4{} + (1u << l), ll = u4{} + l;
-        for (int x = 0; x < 256; x += 4) {
-            const u4 v = at4(c + x), on = is(v != 0u) & is((at4(L.vis + x) & bit) != 0u);
-            const u4 c0 = at4(tc + x), l0 = at4(tl + x);
-            if (two) {
-                put4(sc + x, pick(on, c0, at4(sc + x))), put4(sl + x, pick(on, l0, at4(sl + x)));
-                if (with3d) {
-                    const u4 a3 = at4(t3 + x);
-                    put4(s3 + x, pick(on, a3, at4(s3 + x)));
-                    put4(t3 + x, pick(on, c3 ? at4(c3 + x) : u4{}, a3));
-                }
-            }
-            put4(tc + x, pick(on, v, c0)), put4(tl + x, pick(on, ll, l0));
-        }
-    };
-    for (int k = L.n - 1; k >= 0; k--) {
-        const int n = L.order[k];
-        if (n < 0) {
-            const int p = -1 - n;
-            u32 any = 0;
-            for (int x = 0; x < 256; x++) cur[x] = L.objp[x] == p ? L.objc[x] : 0, any |= cur[x];
-            if (any) over(cur, nullptr, 4);
-        } else if (n == 0 && L.bg3d) {
-            if (!with3d) continue;
-            alignas(16) static thread_local u32 own[256];
-            if (L.gpu)
-                for (int x = 0; x < 256; x++) {
-                    const bool in = x >= L.x0 && x <= L.x1;
-                    cur[x] = in ? OPAQUE : 0, own[x] = in ? 0x1f000000u : 0;
-                }
-            else
-                for (int x = 0; x < 256; x += 4) {
-                    const u4 c = at4(L.bg3d + x), on = is((c >> 24) != 0u);
-                    put4(cur + x, on & ((u32)OPAQUE | ((c >> 3) & 31u) | ((c >> 11) & 31u) << 5 | ((c >> 19) & 31u) << 10));
-                    put4(own + x, c);
-                }
-            over(cur, own, 0);
-        } else {
-            over(L.bg[n], nullptr, (u32)n);
-        }
-    }
+// A line's colours (BGR888) from the top two layers of each pixel. code and aux (or null): how the 3D takes part (mix_code); true if it does
+// anywhere. With a GPU's 3D, the pixels it takes part in get the colour they'd have without it, from the layers under or beside it: the third
+// is looked for too then (Three). Two: false where what is under the top layer makes no difference.
+template <bool Two, bool Three, bool Win> static bool compose_as(const Layers &L, const Mixing &m, u32 *out, u32 *code, u32 *aux) {
+    const u4 back = u4{} + (m.backdrop | OPAQUE), five = u4{} + 5u;
     const u4 one = u4{} + 1u, cnt = u4{} + (u32)m.bldcnt;
     const u4 eva = u4{} + (u32)m.eva, evb = u4{} + (u32)m.evb, evy = u4{} + (u32)m.evy;
+    const u4 none = u4{} + 0xff000000u;
     u4 any_code = {};
-    for (int x = 0; x < 256; x += 4) {
-        const u4 top = at4(tc + x), l = at4(tl + x), own = at4(t3 + x);
-        const u4 first = m.effect ? is((at4(L.vis + x) & 0x20u) != 0u) & is(((cnt >> l) & one) != 0u) : u4{};
-        if (!two) {
-            u4 r = top & 31u, g = (top >> 5) & 31u, b = (top >> 10) & 31u;
-            if (some(first)) {
-                const u4 k = evy & first;
+    struct Seen {  // of four pixels: the first layers' colours, whose they are, and the 3D's own colour where one is the 3D
+        u4 t, tl, t3, s, sl, s3, u, ul, vis;
+    } was = {};
+    u4 was_out = {}, was_code = {}, was_aux = {}, was_has = {};
+    bool kept = false;
+    for (int x = 0; x < L.n_px; x += 4) {
+        Seen q = {};
+        q.vis = Win ? at4(L.vis + x) : u4{} + 0x3fu;
+        u4 ht = {}, hs = {}, hu = {};  // (which of them are found)
+        for (int k = 0; k < L.n; k++) {
+            const Layer &y = L.layer[k];
+            u4 v = at4(y.c + x), own = {};
+            if (y.prio >= 0) v &= is(at4(L.objp + x) == (u32)y.prio);
+            else if (y.own) own = at4(y.own + x);
+            u4 on = is(v != 0u);
+            if (Win) on &= is((q.vis & (1u << y.id)) != 0u);
+            const u4 id = u4{} + y.id, nt = on & ~ht;
+            if (Two) {
+                const u4 ns = on & ht & ~hs;
+                if (Three) {
+                    const u4 nu = on & hs & ~hu;
+                    q.u |= v & nu, q.ul |= id & nu, hu |= nu;
+                }
+                q.s |= v & ns, q.sl |= id & ns, q.s3 |= own & ns, hs |= ns;
+            }
+            q.t |= v & nt, q.tl |= id & nt, q.t3 |= own & nt, ht |= on;
+            if (!some(~(Three ? hu : Two ? hs : ht))) break;
+        }
+        q.t |= back & ~ht, q.tl |= five & ~ht;
+        if (Two) q.s |= back & ~hs, q.sl |= five & ~hs;
+        if (Three) q.u |= back & ~hu, q.ul |= five & ~hu;
+        if (Three) {  // (a scene over one colour: the same four pixels again and again)
+            const bool same = kept && !some((q.t ^ was.t) | (q.tl ^ was.tl) | (q.t3 ^ was.t3) | (q.s ^ was.s) | (q.sl ^ was.sl) | (q.s3 ^ was.s3) |
+                                            (q.u ^ was.u) | (q.ul ^ was.ul) | (q.vis ^ was.vis));
+            if (same) {
+                put4(out + x, was_out), put4(code + x, was_code);
+                put4(aux + x, pick(was_has, was_aux, at4(aux + x)));
+                continue;
+            }
+        }
+        const u4 effects = Win ? is((q.vis & 0x20u) != 0u) : ~u4{};
+        // the colour of a layer over another: with a see-through sprite, the 3D by its own alpha, or BLDCNT's effect
+        u4 sprite, alpha3, eff, second, ea, eb;
+        auto mix = [&](u4 top, u4 l, u4 own, u4 sec, u4 sl) {
+            const u4 first = m.effect ? effects & is(((cnt >> l) & one) != 0u) : u4{};
+            u4 r = top & 31u, g = (top >> 5) & 31u, b = (top >> 10) & 31u, lit = first;
+            if (Two) {
+                second = is(((cnt >> (sl + 8u)) & one) != 0u);
+                sprite = is(l == 4u) & is((top & (u32)(OBJ_SEMI | OBJ_BITMAP)) != 0u) & second;
+                alpha3 = is(own != 0u) & second & ~sprite;
+                eff = first & ~sprite & ~alpha3;
+                const u4 bitmap = is((top & (u32)OBJ_BITMAP) != 0u), own_a = ((top >> 24) & 15u) + 1u, a3 = ((own >> 24) + 1u) >> 1;
+                u4 mixed = sprite | alpha3;
+                ea = pick(sprite, pick(bitmap, own_a, eva), a3), eb = pick(sprite, pick(bitmap, 16u - own_a, evb), 16u - a3);
+                lit = eff;
+                if (m.effect == 1) {
+                    const u4 both = eff & second;
+                    ea = pick(both, eva, ea), eb = pick(both, evb, eb), mixed |= both, lit = u4{};
+                }
+                if (some(mixed)) {
+                    const u4 r2 = sec & 31u, g2 = (sec >> 5) & 31u, b2 = (sec >> 10) & 31u;
+                    r = pick(mixed, least31((r * ea + r2 * eb) >> 4), r), g = pick(mixed, least31((g * ea + g2 * eb) >> 4), g),
+                    b = pick(mixed, least31((b * ea + b2 * eb) >> 4), b);
+                }
+            }
+            if (m.effect >= 2 && some(lit)) {
+                const u4 k = evy & lit;
                 if (m.effect == 2) r += ((31u - r) * k) >> 4, g += ((31u - g) * k) >> 4, b += ((31u - b) * k) >> 4;
                 else r -= (r * k) >> 4, g -= (g * k) >> 4, b -= (b * k) >> 4;
             }
-            put4(out + x, (b << 3 | b >> 2) << 16 | (g << 3 | g >> 2) << 8 | (r << 3 | r >> 2));
-            if (code) put4(code + x, u4{} + 0xff000000u);
+            return (b << 3 | b >> 2) << 16 | (g << 3 | g >> 2) << 8 | (r << 3 | r >> 2);
+        };
+        u4 col = mix(q.t, q.tl, q.t3, q.s, q.sl);
+        if (!code) {
+            put4(out + x, col);
             continue;
         }
-        const u4 sec = at4(sc + x), under3 = with3d ? at4(s3 + x) : u4{};
-        const u4 second = is(((cnt >> (at4(sl + x) + 8u)) & one) != 0u);
-        const u4 is3 = is(own != 0u);
-        // what is done to the pixel: a see-through sprite, the 3D by its own alpha, or BLDCNT's effect
-        const u4 sprite = is(l == 4u) & is((top & (u32)(OBJ_SEMI | OBJ_BITMAP)) != 0u) & second;
-        const u4 alpha3 = is3 & second & ~sprite;
-        const u4 eff = first & ~sprite & ~alpha3;
-        const u4 bitmap = is((top & (u32)OBJ_BITMAP) != 0u), own_a = ((top >> 24) & 15u) + 1u, a3 = ((own >> 24) + 1u) >> 1;
-        u4 mixed = sprite | alpha3;
-        u4 ea = pick(sprite, pick(bitmap, own_a, eva), a3), eb = pick(sprite, pick(bitmap, 16u - own_a, evb), 16u - a3);
-        u4 lit = {};
-        if (m.effect == 1) {
-            const u4 b = eff & second;
-            ea = pick(b, eva, ea), eb = pick(b, evb, eb), mixed |= b;
-        } else {
-            lit = eff;
-        }
-        u4 r = top & 31u, g = (top >> 5) & 31u, b = (top >> 10) & 31u;
-        if (some(mixed)) {
-            const u4 r2 = sec & 31u, g2 = (sec >> 5) & 31u, b2 = (sec >> 10) & 31u;
-            r = pick(mixed, least31((r * ea + r2 * eb) >> 4), r), g = pick(mixed, least31((g * ea + g2 * eb) >> 4), g),
-            b = pick(mixed, least31((b * ea + b2 * eb) >> 4), b);
-        }
-        if (some(lit)) {
-            const u4 k = evy & lit;
-            if (m.effect == 2) r += ((31u - r) * k) >> 4, g += ((31u - g) * k) >> 4, b += ((31u - b) * k) >> 4;
-            else r -= (r * k) >> 4, g -= (g * k) >> 4, b -= (b * k) >> 4;
-        }
-        put4(out + x, (b << 3 | b >> 2) << 16 | (g << 3 | g >> 2) << 8 | (r << 3 | r >> 2));
-        if (!code) continue;
         // how the 3D takes part, for a GPU's larger 3D (mix_code)
-        const u4 none = u4{} + 0xff000000u, is_under = is(under3 != 0u);
-        u4 c = none, ax = {};
-        if (some(is3 | is_under)) {
-            const u4 sec8 = rgb4(sec), top8 = rgb4(top);
+        u4 c = none, ax = {}, has = {};
+        const u4 is3 = is(q.t3 != 0u), is_under = is(q.s3 != 0u);
+        if (Two && some(is3 | is_under)) {
+            const u4 sec8 = rgb4(q.s), top8 = rgb4(q.t);
             auto mode1 = [&](u4 k) { return (k << 2 | 1u) << 24; };
             c = pick(is3, u4{} + mix_code(0, 0), c), ax = pick(is3, sec8, ax);
             const u4 s = sprite & is_under;
@@ -524,18 +537,70 @@ static bool compose(const Layers &L, const Mixing &m, bool with3d, u32 *out, u32
                 const u4 e3 = eff & is3;
                 c = pick(e3, mode1(16u - evy), c), ax = pick(e3, m.effect == 2 ? scale4(u4{} + 0xffffffu, evy) : u4{}, ax);
             }
+            has = is(c != none);
+            any_code |= has;
+            if (Three && some(has)) {
+                const u4 gone = is3 | is_under;
+                col = pick(has, mix(pick(is3, q.s, q.t), pick(is3, q.sl, q.tl), u4{}, pick(gone, q.u, q.s), pick(gone, q.ul, q.sl)), col);
+            }
         }
-        const u4 has = is(c != none);
-        any_code |= has;
-        put4(code + x, c), put4(aux + x, pick(has, ax, at4(aux + x)));
+        put4(out + x, col), put4(code + x, c), put4(aux + x, pick(has, ax, at4(aux + x)));
+        if (Three) was = q, was_out = col, was_code = c, was_aux = ax, was_has = has, kept = true;
     }
     return some(any_code);
 }
+static bool compose(const Layers &L, const Mixing &m, u32 *out, u32 *code, u32 *aux) {
+    bool with3d = false;
+    for (int k = 0; k < L.n; k++) with3d |= L.layer[k].own != nullptr;
+    const bool two = m.semi || m.effect == 1 || with3d;
+    const auto as = with3d && L.gpu && code ? (L.vis ? compose_as<true, true, true> : compose_as<true, true, false>)
+                    : two                   ? (L.vis ? compose_as<true, false, true> : compose_as<true, false, false>)
+                                            : (L.vis ? compose_as<false, false, true> : compose_as<false, false, false>);
+    return as(L, m, out, code, aux);
+}
+
+// The scenery behind a scene in perspective, past the sides of the screen (a line of out, whose first pixel is the screen's): its map goes
+// on there, or a picture of the screen's size is seen as in a mirror. Else nothing.
+static void past_sides(Engine &e, int n, int line, u32 *out, int more, bool text, bool scenery) {
+    if (!scenery) {
+        for (int x = 0; x < more; x++) out[-1 - x] = 0, out[256 + x] = 0;
+    } else if (text) {
+        text_bg(e, n, line, out, -more, 0);
+        text_bg(e, n, line, out, 256, 256 + more);
+    } else {
+        for (int x = 0; x < more; x++) out[-1 - x] = out[x], out[256 + x] = out[255 - x];
+    }
+}
 
 // (cap: engine A's own picture, whatever the display shows, before the master brightness: what a capture takes)
-static void render_engine(const Frame2D &d, bool a, int line, u32 *dst, u32 *aux, bool cap = false) {
-    static thread_local u32 aux_none[256];
+// at: the line, and with more of the game asked for (Frame2D::around) those above the first (less than 0) and under the last
+// the reference points of BG2 and BG3 before a line: the registers' at the first one, and each line's step added
+static void affine_at(const Frame2D &d, bool a, int line) {
+    Affine &af = aff[a ? 0 : 1];
+    for (int n = 0; n < 2; n++) {
+        s32 at[2];
+        memcpy(at, d.io[0][a ? 0 : 1] + 0x28 + n * 0x10, 8);
+        af.x[n] = (s32)((u32)at[0] << 4) >> 4, af.y[n] = (s32)((u32)at[1] << 4) >> 4;
+        for (int l = 0; l < line; l++) {
+            s16 step[4];
+            memcpy(step, d.io[l][a ? 0 : 1] + 0x20 + n * 0x10, 8);
+            af.x[n] += step[1], af.y[n] += step[3];
+        }
+    }
+}
+
+// on: the sprites of this line (sprite_lines)
+static void render_engine(const Frame2D &d, bool a, int at, u32 *dst, u32 *aux, const u64 on[2], bool cap = false, Around ar = {}) {
+    static thread_local u32 aux_none[k_wide];
     if (!aux) aux = aux_none;
+    const int line = std::clamp(at, 0, 191), W = ar.w();
+    const bool own = at == line;  // (the screen's)
+    const bool past = ar.x || ar.y;
+    const int more = ar.x ? k_around_x : 0;  // (worked with: a multiple of 4)
+    beyond2d::Beyond *const mem = past && d.remember && !cap ? &memory_of(a) : nullptr;
+    for (int x = 0; ar.x && x < ar.x; x++) dst[x] = dst[W - 1 - x] = 0xff000000u;
+    if (!own)
+        for (int x = 0; x < W; x++) dst[x] = 0xff000000u;
     Engine e;
     e.d = &d;
     e.a = a;
@@ -549,15 +614,11 @@ static void render_engine(const Frame2D &d, bool a, int line, u32 *dst, u32 *aux
     e.objmap = a ? d.map_obja : d.map_objb;
     e.objpieces = a ? 16 : 8;
     Affine &af = aff[a ? 0 : 1];
-    if (line == 0) {
-        for (int n = 0; n < 2; n++) {
-            const u32 base = 0x28 + n * 0x10;
-            af.x[n] = (s32)(e.rd32(base) << 4) >> 4;
-            af.y[n] = (s32)(e.rd32(base + 4) << 4) >> 4;
-        }
-    }
+    if (at <= 0) affine_at(d, a, 0);
     const bool engine_on = a ? (d.powcnt[line] & 2) : (d.powcnt[line] & 0x200);
     const int dmode = cap ? 1 : (e.dispcnt >> 16) & 3;
+    if (!own && (!engine_on || dmode != 1 || (e.dispcnt & 0x80))) return;
+    dst += ar.x;  // (up to where the layers are put together: the screen's own part)
     if (!engine_on || dmode == 0 || (e.dispcnt & 0x80)) {
         for (int x = 0; x < 256; x++) dst[x] = engine_on && dmode == 0 ? 0xffffffff : (e.dispcnt & 0x80) ? 0xffffffff : 0xff000000;
         if (!engine_on) for (int x = 0; x < 256; x++) dst[x] = 0xff000000;
@@ -579,26 +640,86 @@ static void render_engine(const Frame2D &d, bool a, int line, u32 *dst, u32 *aux
         goto bright;
     }
     {
-        alignas(16) static thread_local u32 bg[4][256];  // (each thread its own: the two engines may be drawn at once)
-        alignas(16) static thread_local u32 objc[256];
-        static thread_local u8 objp[256], objw[256];
+        alignas(16) static thread_local u32 bg[4][k_wide];  // (each thread its own: the two engines may be drawn at once)
+        alignas(16) static thread_local u32 objc[k_wide];
+        alignas(16) static thread_local u32 objp[k_wide];
+        static thread_local u8 objw[k_wide];
+        const int N = 256 + 2 * more;
         const int mode = e.dispcnt & 7;
         bool show[4];
         const u32 *bg0_3d = nullptr;
-        static const u32 maybe3d[256] = {};  // (the GPU's 3D: where it is, the 2D doesn't know)
+        static const u32 maybe3d[k_wide] = {};  // (the GPU's 3D: where it is, the 2D doesn't know)
+        alignas(16) static thread_local u32 mid3d[k_wide];
         const bool g3 = a && (e.dispcnt & 8) && d.has3d && d.gpu3d;
         // with the GPU's 3D: where on this line it may be (elsewhere, none)
-        const int sx0 = g3 ? d.span3d[line][0] : 0, sx1 = g3 ? d.span3d[line][1] : 255;
+        const bool deep = g3 && past && d.deep3d;
+        const int sx0 = !g3 ? 0 : own ? d.span3d[line][0] : deep ? 0 : 255, sx1 = !g3 ? 255 : own ? d.span3d[line][1] : deep ? 255 : 0;
         for (int n = 0; n < 4; n++) show[n] = (e.dispcnt >> (8 + n)) & 1;
         if (show[0]) {
             if (a && (e.dispcnt & 8) && d.has3d) bg0_3d = g3 ? maybe3d : d.fb3d + line * 256;
-            if (g3 && sx0 > sx1) show[0] = false, bg0_3d = nullptr;  // (the GPU's 3D: nothing on this line)
-            if (!bg0_3d && !(a && (e.dispcnt & 8))) text_bg(e, 0, line, bg[0]);
+            if (g3 && sx0 > sx1 && !deep) show[0] = false, bg0_3d = nullptr;  // (the GPU's 3D: nothing on this line)
+            if (bg0_3d && !g3 && past) {  // (the CPU's: the screen's part alone)
+                if (own) memset(mid3d, 0, sizeof mid3d), memcpy(mid3d + more, bg0_3d, 1024), bg0_3d = mid3d;
+                else bg0_3d = nullptr;
+            }
+            if (!bg0_3d && !(a && (e.dispcnt & 8)) && (own || (past && d.remember && !cap && !deep))) text_bg(e, 0, line, bg[0] + more);
             else if (!bg0_3d) show[0] = false;
         }
-        if (show[1]) text_bg(e, 1, line, bg[1]);
+        const int behind = deep && show[0] && bg0_3d ? e.rd16(0x08) & 3 : 4;  // (the backgrounds from this priority on are behind the scene)
+        const bool flat = mem && !deep;
+        // Neither a scene nor remembered: past the screen there are only the sprites that its edge cuts
+        const bool cut_only = past && !deep && !flat;
+        const bool any_sprite = sprites(e, at, objc + more, objp + more, objw + more, more, past, on);
+        bool cut = false;
+        if (cut_only) {
+            u32 there = 0;
+            for (int x = 0; x < more; x++) there |= objc[x] | objc[more + 256 + x];
+            if (!own)
+                for (int x = 0; x < 256; x++) there |= objc[more + x];
+            cut = there != 0;
+            if (!own && !cut) return;  // (black)
+        }
+        const bool sides_too = more && !(cut_only && !cut);  // (else the screen's part alone, as without all this)
+        static thread_local u8 known_px[k_wide], known_one[k_wide];
+        if (flat) memset(known_px, 0, sizeof known_px);
+        // what the game showed there before: a background's, past the screen's edges
+        auto before = [&](int n) {
+            const beyond2d::Bg &b = mem->bg[n];
+            const u32 *const map = a ? d.map_bgext_a : d.map_bgext_b;
+            const bool last = n == mem->behind;  // (the one behind the others goes on behind them, where one of them is known)
+            const int slot = n < 2 && (e.rd16(0x08 + n * 2) & 0x2000) ? n + 2 : n;
+            const u32 m = map[slot];
+            const bool ext = b.deep && (e.dispcnt >> 30 & 1);
+            auto colour = [&](u16 te, u8 idx) -> u32 {
+                u16 v = 0;
+                if (b.row == 1) v = e.bgpal[idx];
+                else if (!ext) v = e.bgpal[b.deep ? idx : (te >> 12) * 16 + idx];
+                else if (m != ~0u) memcpy(&v, d.vram + m + ((te >> 12) * 256 + idx) * 2, 2);
+                return OPAQUE | (v & 0x7fff);
+            };
+            memset(known_one, 0, sizeof known_one);
+            const int parts[2][2] = {{-more, own ? 0 : 256 + more}, {own ? 256 : 0, own ? 256 + more : 0}};
+            for (const auto &p : parts) mem->line(e, n, at, p[0], p[1], bg[n] + more, known_one + more, last, colour);
+            for (int x = 0; x < N; x++) {
+                if ((known_one[x] & 3) == 2 && !(known_px[x] & 1)) bg[n][x] = 0;
+                known_px[x] |= known_one[x] & 5;
+            }
+        };
+        auto nothing = [&](int n) {  // (of this background: not in what is past the screen on a line that isn't the screen's)
+            if (own || flat || (n && (e.rd16(0x08 + n * 2) & 3) >= behind)) return false;
+            return !(show[n] = false);
+        };
+        auto sides = [&](int n, bool text) {
+            if (!past) return;
+            if (flat && text) return;  // (all of them, the one behind last: below)
+            const bool scenery = n && (e.rd16(0x08 + n * 2) & 3) >= behind;
+            past_sides(e, n, line, bg[n] + more, more, text, scenery);
+            if (!own && !scenery) memset(bg[n], 0, sizeof bg[n]);
+        };
+        if (show[0] && !bg0_3d) sides(0, true);
+        if (show[1] && !nothing(1)) text_bg(e, 1, line, bg[1] + more), sides(1, true);
         for (int n = 2; n < 4; n++) {
-            if (!show[n]) continue;
+            if (!show[n] || nothing(n)) continue;
             int kind = -1;  // -1 text
             const u16 cnt = e.rd16(0x08 + n * 2);
             const int ext = !(cnt & 0x80) ? 1 : (cnt & 4) ? 3 : 2;
@@ -613,10 +734,18 @@ static void render_engine(const Frame2D &d, bool a, int line, u32 *dst, u32 *aux
             default: kind = -2; break;
             }
             if (kind == -2) show[n] = false;
-            else if (kind == -1) text_bg(e, n, line, bg[n]);
-            else affine_bg(e, n, line, bg[n], kind);
+            else if (kind == -1) text_bg(e, n, line, bg[n] + more), sides(n, true);
+            else affine_bg(e, n, line, bg[n] + more, kind), sides(n, flat && mem->bg[n].on);
         }
-        sprites(e, line, objc, objp, objw);
+        if (flat) {
+            for (int n = 0; n < 4; n++)
+                if (show[n] && mem->bg[n].on && !(n == 0 && bg0_3d) && n != mem->behind) before(n);
+                else if (show[n] && !mem->bg[n].on && !(n == 0 && bg0_3d)) past_sides(e, n, line, bg[n] + more, more, false, false);
+            if (mem->behind >= 0 && show[mem->behind] && !(mem->behind == 0 && bg0_3d)) before(mem->behind);
+            if (!own)
+                for (int n = 0; n < 4; n++)
+                    if (show[n] && !mem->bg[n].on) memset(bg[n], 0, sizeof bg[n]);
+        }
         // windows
         const u32 w0h = e.rd16(0x40), w1h = e.rd16(0x42), w0v = e.rd16(0x44), w1v = e.rd16(0x46);
         const u16 winin = e.rd16(0x48), winout = e.rd16(0x4a);
@@ -629,19 +758,48 @@ static void render_engine(const Frame2D &d, bool a, int line, u32 *dst, u32 *aux
         const int effect = (bldcnt >> 6) & 3;
         const u16 backdrop = e.bgpal[0] & 0x7fff;
         // the order layers are looked at: at each priority the sprites first, then the backgrounds by number (-1 - p: sprites of p)
-        int order[8], n_order = 0;
-        for (int p = 0; p < 4; p++) {
-            order[n_order++] = -1 - p;
-            for (int n = 0; n < 4; n++)
-                if (show[n] && (e.rd16(0x08 + n * 2) & 3) == p) order[n_order++] = n;
+        // (the 3D by its own array; a layer with nothing on this line is left out)
+        const int in = sides_too || !own ? 0 : more, lead = more - in;  // (what is left out of the line at its left)
+        const bool alone = !past || (own && !lead);
+        const int n_px = alone ? 256 : N;
+        const auto empty = [&](const u32 *c) {
+            u4 any = {};
+            for (int x = 0; x < n_px; x += 4) any |= at4(c + x);
+            return !some(any);
+        };
+        alignas(16) static thread_local u32 c3[k_wide], own3[k_wide];
+        if (show[0] && bg0_3d) {
+            if (g3) {  // (a GPU's: where it may be, opaque)
+                const auto fill = [&](int from, int to, bool is3) {
+                    for (int x = std::max(from, 0); x < std::min(to, n_px); x++) c3[x] = is3 ? OPAQUE : 0, own3[x] = is3 ? 0x1f000000u : 0;
+                };
+                fill(0, lead, deep), fill(lead, lead + 256, false), fill(lead + sx0, lead + sx1 + 1, true), fill(lead + 256, n_px, deep);
+            } else {
+                for (int x = 0; x < n_px; x += 4) {
+                    const u4 c = at4(bg0_3d + in + x);
+                    put4(own3 + x, c);
+                    put4(c3 + x, is((c >> 24) != 0u) & ((u32)OPAQUE | ((c >> 3) & 31u) | ((c >> 11) & 31u) << 5 | ((c >> 19) & 31u) << 10));
+                }
+            }
+        }
+        Layer layer[8];
+        int n_layers = 0;
+        for (u32 p = 0; p < 4; p++) {
+            if (any_sprite) layer[n_layers++] = {objc + in, nullptr, (int)p, 4};
+            for (int n = 0; n < 4; n++) {
+                if (!show[n] || (e.rd16(0x08 + n * 2) & 3) != p) continue;
+                if (n == 0 && bg0_3d) layer[n_layers++] = {c3, own3, -1, 0};
+                else if (!empty(bg[n] + in)) layer[n_layers++] = {bg[n] + in, nullptr, -1, (u32)n};
+            }
         }
         // which layers each pixel lets through (the windows; the first one to hold it decides)
-        alignas(16) static thread_local u32 vis[256];
-        for (int x = 0; x < 256; x++) vis[x] = any_win ? winout & 0x3f : 0x3f;
+        alignas(16) static thread_local u32 vis_px[k_wide];
+        u32 *const vis = vis_px + more;
         if (any_win) {
+            for (int x = -more; x < 256 + more; x++) vis[x] = winout & 0x3f;
             if (winobj)
                 for (int x = 0; x < 256; x++)
-                    if (objw[x]) vis[x] = (winout >> 8) & 0x3f;
+                    if (objw[more + x]) vis[x] = (winout >> 8) & 0x3f;
             auto window = [&](u32 h, u32 m) {
                 const int lo = h >> 8, hi = h & 0xff;
                 if (lo <= hi) for (int x = lo; x < hi; x++) vis[x] = m;
@@ -652,32 +810,51 @@ static void render_engine(const Frame2D &d, bool a, int line, u32 *dst, u32 *aux
             };
             if (in1y) window(w1h, (winin >> 8) & 0x3f);
             if (in0y) window(w0h, winin & 0x3f);
+            for (int x = 0; x < more; x++) vis[-1 - x] = vis[0], vis[256 + x] = vis[255];
         }
         const bool told = !cap && !d.native3d;  // (how the 3D takes part in each pixel is wanted)
-        alignas(16) static thread_local u32 out[2][256], code[256];
-        u32 semi = 0;  // (see-through sprites on this line)
-        for (int x = 0; x < 256; x++) semi |= objc[x];
-        const Mixing mx = {bldcnt, eva, evb, evy, effect, backdrop, (semi & (OBJ_SEMI | OBJ_BITMAP)) != 0};
-        const Layers ly = {order, n_order, bg, objc, objp, vis, bg0_3d, g3 ? sx0 : 0, g3 ? sx1 : 255, g3};
-        const bool coded = compose(ly, mx, true, out[0], told && bg0_3d ? code : nullptr, aux);
-        if (!told || !bg0_3d) {
-            for (int x = 0; x < 256; x++) dst[x] = out[0][x] | 0xff000000u;
-        } else if (!g3 || !coded) {
-            for (int x = 0; x < 256; x++) dst[x] = out[0][x] | code[x];
-        } else {  // (the GPU's 3D among the top two: the colour without it, from the two under or beside it)
-            compose(ly, mx, false, out[1], nullptr, nullptr);
-            for (int x = 0; x < 256; x++) dst[x] = (code[x] != 0xff000000u ? out[1][x] : out[0][x]) | code[x];
+        alignas(16) static thread_local u32 out[k_wide], code[k_wide], mix[k_wide];
+        u4 semi = {};  // (see-through sprites on this line)
+        for (int x = 0; x < N && any_sprite; x += 4) semi |= at4(objc + x);
+        const Mixing mx = {bldcnt, eva, evb, evy, effect, backdrop, some(semi & (u32)(OBJ_SEMI | OBJ_BITMAP))};
+        const Layers ly = {n_px, n_layers, layer, objp + in, any_win ? vis_px + in : nullptr, g3};
+        const bool two = told && show[0] && bg0_3d;
+        compose(ly, mx, out, two ? code : nullptr, alone ? aux + ar.x : mix);
+        if (alone) {
+            for (int x = 0; x < 256; x += 4) put4(dst + x, at4(out + x) | (two ? at4(code + x) : u4{} + 0xff000000u));
+        } else {  // the screen's part and what is asked for past it: black where there's nothing but the colour behind everything
+            u32 *const to = dst - ar.x, *const ax = aux;
+            const int side = more - ar.x;
+            if (own) {  // (the screen's: as without all this)
+                for (int x = more; x < more + 256; x += 4) put4(to + x - side, at4(out + x) | (two ? at4(code + x) : u4{} + 0xff000000u));
+                memcpy(ax + ar.x, mix + more, 256 * 4);
+            } else if (deep) {  // (a scene is everywhere)
+                for (int x = more; x < more + 256; x += 4) put4(to + x - side, at4(out + x) | (two ? at4(code + x) : u4{} + 0xff000000u));
+                memcpy(ax + ar.x, mix + more, 256 * 4);
+            }
+            for (int x = 0; x < W; x++) {
+                if ((own || deep) && x == ar.x) x += 256;
+                if (x >= W) break;
+                const int i = side + x;
+                const u32 c = two ? code[i] : 0xff000000u;
+                bool any = deep || objc[i] || (flat && mem->back_seen && (known_px[i] & 1));
+                for (int n = 0; n < 4 && !any; n++) any = show[n] && !(n == 0 && bg0_3d) && bg[n][i];
+                to[x] = any ? out[i] | c : 0xff000000u;
+                if (flat && (known_px[i] & 4) && c == 0xff000000u && !objc[i]) to[x] = 0xff000000u | scale8(to[x], 7);  // (dim: not seen yet)
+                ax[x] = mix[i];
+            }
         }
     }
 bright:
+    dst -= ar.x;
     if (d.native3d)
-        for (int x = 0; x < 256; x++) dst[x] |= 0xff000000u;
+        for (int x = 0; x < W; x++) dst[x] |= 0xff000000u;
     if (!cap) {
     const u16 mb = e.rd16(0x6c);
     const int f = std::min(mb & 31, 16), m = mb >> 14;
     const bool lit = f && (m == 1 || m == 2);
     const u32 lit_code = lit ? (u32)(m << 5 | f) << 24 : 0;  // (for the GPU's mix, in aux's alpha)
-    for (int x = 0; x < 256; x++) {
+    for (int x = 0; x < W; x++) {
         const u32 c = dst[x];
         if ((c >> 24) != 0xff) aux[x] = (aux[x] & 0xffffff) | lit_code;
         if (!lit) continue;
@@ -688,7 +865,7 @@ bright:
     }
 }
 advance:
-    for (int n = 0; n < 2; n++) {
+    for (int n = 0; n < 2 && own; n++) {
         const u32 base = 0x20 + n * 0x10;
         af.x[n] += (s16)e.rd16(base + 2);
         af.y[n] += (s16)e.rd16(base + 6);
@@ -708,6 +885,56 @@ void gpu2d_main_line(Ds &d, int line, const u16 *px) {
     d.main_shown = true;
 }
 
+void gpu2d_sent(Ds &d, u32 to, u32 n) {
+    Sent2D &s = *d.sent;
+    if (d.vcount >= 192) return;
+    const bool pal = to >> 24 == 5;
+    while (n) {
+        const u32 k = std::min(n, 0x400 - (to & 0x3ff));
+        const u8 *from = pal ? d.palette + (to & 0x7ff) : d.c9.pt[to >> 12];
+        if (from && !pal) from += to & 0xfff;
+        if (from) {
+            if (s.count >= (int)std::size(s.one) || s.used + k > sizeof s.data) return;  // (more than any picture needs)
+            const u32 part = (to >> 21) & 7;  // (A's backgrounds, B's, A's sprites, B's; from 4 on, a bank that A shows as it is)
+            s.one[s.count++] = {(u8)d.vcount, (u8)(pal ? (to >> 10) & 1 : part < 4 ? part & 1 : 0), pal, (u32)(from - (pal ? d.palette : d.vram)), k, s.used};
+            memcpy(s.data + s.used, from, k);
+            s.used += k;
+        }
+        to += k, n -= k;
+    }
+}
+
+namespace {
+// An engine's memory at each line of a frame, for games that send it while the picture is shown (Sent2D): as it was before the first
+// line, then each piece again at its line. The two engines' memories are apart: each may be at a line of its own.
+class Sending {
+public:
+    Sending(const Frame2D &frame, bool a) : f(const_cast<Frame2D &>(frame)), engine(a ? 0 : 1) {
+        for (int k = f.sent.count - 1; k >= 0; k--) turn(k);
+    }
+    ~Sending() { upto(1000); }
+    void upto(int line) {  // what was sent before that line
+        for (; next < f.sent.count && f.sent.one[next].line < line; next++) turn(next);
+    }
+    static bool any(const Frame2D &f, bool a) {
+        for (int k = 0; k < f.sent.count; k++)
+            if (f.sent.one[k].engine == (a ? 0 : 1)) return true;
+        return false;
+    }
+
+private:
+    void turn(int k) {  // what is there, and what was before
+        const Sent2D::One &o = f.sent.one[k];
+        if (o.engine != engine) return;
+        u8 *const p = (o.palette ? f.palette : f.vram) + o.at;
+        std::swap_ranges(p, p + o.n, f.sent.data + o.data);
+    }
+    Frame2D &f;
+    const int engine;
+    int next = 0;
+};
+}  // namespace
+
 // DISPCAPCNT: this frame's picture (engine A's, or the 3D alone) into a bank of VRAM, mixed with another or with main memory's, or
 // either by itself. Games show it on the other screen, or the next frame.
 static void capture(Ds &d, const Frame2D &f, u32 cnt, const u32 *fb3d) {
@@ -718,7 +945,12 @@ static void capture(Ds &d, const Frame2D &f, u32 cnt, const u32 *fb3d) {
     const int eva = std::min<int>(cnt & 31, 16), evb = std::min<int>((cnt >> 8) & 31, 16);
     const bool use_a = src != 1, use_b = src != 0, only3d = cnt & 0x01000000, from_main = cnt & 0x02000000;
     u8 *const to = d.vram + bank * 0x20000;
+    static thread_local u64 on[192 + 2 * k_around_y][2];
+    if (use_a && !only3d) sprite_lines(f.oam, on);
+    std::optional<Sending> sending;
+    if (use_a && !only3d && Sending::any(f, true)) sending.emplace(f, true);
     for (int y = 0; y < h; y++) {
+        if (sending) sending->upto(y);
         u16 pa[256], pb[256];
         if (use_a) {
             u32 line[256];
@@ -730,7 +962,7 @@ static void capture(Ds &d, const Frame2D &f, u32 cnt, const u32 *fb3d) {
                     pa[x] = (u16)(((c >> 3) & 31) | ((c >> 11) & 31) << 5 | ((c >> 19) & 31) << 10 | ((c >> 24) ? 0x8000 : 0));
                 }
             } else {
-                render_engine(f, true, y, line, nullptr, true);
+                render_engine(f, true, y, line, nullptr, on[y + k_around_y], true);
                 for (int x = 0; x < w; x++) pa[x] = (u16)(((p[x] >> 3) & 31) | ((p[x] >> 11) & 31) << 5 | ((p[x] >> 19) & 31) << 10 | 0x8000);
             }
         }
@@ -772,7 +1004,13 @@ void gpu2d_frame(Ds &d) {
     memcpy(f.powcnt, d.line_pow, sizeof f.powcnt);
     memcpy(f.palette, d.palette, sizeof f.palette);
     memcpy(f.oam, d.oam, sizeof f.oam);
-    memcpy(f.vram, d.vram, sizeof f.vram);
+    // (a bank no processor can write in, the 3D's textures or what isn't in use, stays as it was copied)
+    static const u32 k_at[10] = {0, 0x20000, 0x40000, 0x60000, 0x80000, 0x90000, 0x94000, 0x98000, 0xa0000, 0xa4000};
+    for (int b = 0; b < 9; b++) {
+        if (!(d.banks_open >> b & 1) && f.vram_stamp[b] == d.bank_stamp[b]) continue;
+        memcpy(f.vram + k_at[b], d.vram + k_at[b], k_at[b + 1] - k_at[b]);
+        f.vram_stamp[b] = d.bank_stamp[b];
+    }
     memcpy(f.map_lcdc, d.map_lcdc, sizeof f.map_lcdc);
     memcpy(f.map_bga, d.map_bga, sizeof f.map_bga);
     memcpy(f.map_bgb, d.map_bgb, sizeof f.map_bgb);
@@ -781,6 +1019,9 @@ void gpu2d_frame(Ds &d) {
     memcpy(f.map_bgext_a, d.map_bgext_a, sizeof f.map_bgext_a);
     memcpy(f.map_bgext_b, d.map_bgext_b, sizeof f.map_bgext_b);
     f.map_objext_a = d.map_objext_a, f.map_objext_b = d.map_objext_b;
+    f.sent.count = d.sent->count, f.sent.used = d.sent->used;
+    if (f.sent.count) memcpy(f.sent.one, d.sent->one, f.sent.count * sizeof f.sent.one[0]), memcpy(f.sent.data, d.sent->data, f.sent.used);
+    d.sent->count = 0, d.sent->used = 0;
     const u32 *l3 = gpu3d_line(d, 0);
     f.has3d = l3 != nullptr;
     f.main_shown = d.main_shown;
@@ -796,6 +1037,9 @@ void gpu2d_frame(Ds &d) {
     if (f.native3d) l3 = gpu3d_pixels(d);
     if (l3 && !f.gpu3d) memcpy(f.fb3d, l3, sizeof f.fb3d);
     if (l3 && f.gpu3d) gpu3d_see_through(f.see3d, f.span3d);
+    f.around[0] = d.around[0], f.around[1] = d.around[1];
+    f.remember = d.remember;
+    f.deep3d = l3 && f.gpu3d && gpu3d_deep();
     f.serial3d = l3 && !f.native3d ? gpu3d_serial() : 0;
     f.cap = 0;
     if (take) {
@@ -810,7 +1054,10 @@ void gpu2d_frame(Ds &d) {
         }
     }
     if (d.frame2d_ready) d.frame2d_ready(d.frame2d_user);
-    else gpu2d_render(f, d.fb);
+    else {
+        u32 *const out[2] = {d.fb[0], d.fb[1]};
+        gpu2d_render(f, out);
+    }
 }
 
 void gpu2d_capture(Ds &d) {
@@ -821,18 +1068,141 @@ void gpu2d_capture(Ds &d) {
     __atomic_store_n(&d.cap_done, 1, __ATOMIC_RELEASE);
 }
 
-void gpu2d_render_engine(const Frame2D &f, bool a, u32 (*out)[256 * 192], u32 (*aux)[256 * 192]) {
-    for (int line = 0; line < 192; line++) {
-        // POWCNT1 bit 15: engine A on the top screen
-        const bool a_top = f.powcnt[line] & 0x8000;
-        const int s = a == a_top ? 0 : 1;
-        render_engine(f, a, line, out[s] + line * 256, aux ? aux[s] + line * 256 : nullptr);
+// The backgrounds of an engine for this frame, and what they show kept (beyond2d.h), before its lines are drawn
+static void remember(const Frame2D &f, bool a) {
+    beyond2d::Beyond &mem = memory_of(a);
+    mem.frames++;
+    Engine e;
+    e.d = &f, e.a = a;
+    e.bgmap = a ? f.map_bga : f.map_bgb, e.bgpieces = a ? 32 : 8;
+    e.io = f.io[96][a ? 0 : 1];
+    e.dispcnt = e.rd32(0);
+    const int mode = e.dispcnt & 7;
+    const bool shown = (e.dispcnt >> 16 & 3) == 1 && !(e.dispcnt & 0x80) && (f.powcnt[96] & (a ? 2 : 0x200)) && !(a && f.deep3d);
+    mem.behind = -1;
+    for (int n = 0; n < 4; n++) {
+        beyond2d::Bg &b = mem.bg[n];
+        b.row = 0;
+        // (those that can be turned: maps of tiles only, 16 bits each or 8)
+        const u16 c96 = e.rd16(0x08 + n * 2);
+        if (n == 2 ? mode == 2 || mode == 4 || mode == 5 : n == 3 && mode >= 1 && mode <= 5)
+            b.row = n == 2 ? (mode == 5 ? 2 : 1) : mode <= 2 ? 1 : 2;
+        if (b.row == 2 && (c96 & 0x80)) b.row = 0;  // (a bitmap)
+        const bool text = n < 2 ? !(n == 0 && a && (e.dispcnt & 8)) : n == 2 ? mode == 0 || mode == 1 || mode == 3 : mode == 0;
+        b.on = shown && (text || b.row) && mode < 6 && (e.dispcnt >> (8 + n) & 1);
+        if (!b.on) continue;
+        auto io16 = [&](int y, u32 o) {
+            u16 v;
+            memcpy(&v, f.io[y][a ? 0 : 1] + o, 2);
+            return v;
+        };
+        if (b.row) {
+            const u32 at = 0x20 + (n - 2) * 0x10;
+            const int side = 16 << (c96 >> 14), px = side * 8;
+            s32 rx, ry;
+            memcpy(&rx, f.io[0][a ? 0 : 1] + at + 8, 4), memcpy(&ry, f.io[0][a ? 0 : 1] + at + 12, 4);
+            const int x = (s32)((u32)rx << 4) >> 12, y = (s32)((u32)ry << 4) >> 12;
+            for (int k = 0; k < 192; k += 8)
+                if (io16(k, at) != 256 || io16(k, at + 2) || io16(k, at + 4) || io16(k, at + 6) != 256) b.on = false;  // (turned, or of another size)
+            if (!(c96 & 0x2000) && (x < 0 || y < 0 || x + 256 > px || y + 192 > px)) b.on = false;  // (more than its map is seen)
+            if (!b.on) continue;
+            b.prio = c96 & 3, b.mw = b.mh = side, b.deep = true, b.sx = x & (px - 1), b.sy = y & (px - 1);
+            b.chars = ((c96 >> 2) & 15) * 0x4000 + (a ? ((e.dispcnt >> 24) & 7) * 0x10000 : 0);
+            b.screen = ((c96 >> 8) & 31) * 0x800 + (a ? ((e.dispcnt >> 27) & 7) * 0x10000 : 0);
+            for (int k = 0; k < 192; k++) b.h[k] = (u16)b.sx, b.v[k] = (u16)b.sy, b.good[k] = io16(k, 1) >> n & 1;
+            if (mem.behind < 0 || b.prio >= mem.bg[mem.behind].prio) mem.behind = n;
+            mem.learn(e, n);
+            continue;
+        }
+        u16 cnt[192];
+        for (int y = 0; y < 192; y++) cnt[y] = io16(y, 0x08 + n * 2), b.h[y] = io16(y, 0x10 + n * 4) & 511, b.v[y] = io16(y, 0x12 + n * 4) & 511;
+        int best = 0, best_n = 0;  // the scroll most of its lines have
+        for (int y = 0; y < 192 && best_n <= 24; y += 4) {
+            int same = 0;
+            for (int k = 0; k < 192; k += 4) same += b.h[k] == b.h[y] && b.v[k] == b.v[y] && cnt[k] == cnt[y];
+            if (same > best_n) best_n = same, best = y;
+        }
+        const u16 c = cnt[best];
+        for (int y = 0; y < 192; y++) b.good[y] = b.h[y] == b.h[best] && b.v[y] == b.v[best] && cnt[y] == c && (io16(y, 1) >> n & 1);
+        b.prio = c & 3, b.mw = c & 0x4000 ? 64 : 32, b.mh = c & 0x8000 ? 64 : 32, b.deep = c & 0x80;
+        b.sx = b.h[best] & (b.mw * 8 - 1), b.sy = b.v[best] & (b.mh * 8 - 1);
+        b.chars = ((c >> 2) & 15) * 0x4000 + (a ? ((e.dispcnt >> 24) & 7) * 0x10000 : 0);
+        b.screen = ((c >> 8) & 31) * 0x800 + (a ? ((e.dispcnt >> 27) & 7) * 0x10000 : 0);
+        if (mem.behind < 0 || b.prio >= mem.bg[mem.behind].prio) mem.behind = n;
+        mem.learn(e, n);
+    }
+    mem.trim();
+}
+
+// The lines of a frame, by pieces: whoever has time takes the next one, of its own engine first
+constexpr int k_piece = 16, k_first = -k_around_y, k_last = 192 + k_around_y;
+static int shown_on(const Frame2D &f, bool a) { return a == ((f.powcnt[96] & 0x8000) != 0) ? 0 : 1; }
+static bool keeps(const Frame2D &f, bool a) {
+    const Around &ar = f.around[shown_on(f, a)];
+    return f.remember && (ar.x || ar.y);
+}
+
+void Share2D::begin(const Frame2D &frame, u32 *const o[2], u32 *const x[2]) {
+    f = &frame, has_aux = x != nullptr;
+    for (int s = 0; s < 2; s++) out[s] = o[s], aux[s] = x ? x[s] : nullptr;
+    for (int e = 0; e < 2; e++) sprite_lines(frame.oam + e * 0x400, on[e]);
+    for (int e = 0; e < 2; e++) next[e] = k_first, ready[e] = keeps(frame, e == 0) ? 0 : 2, sends[e] = Sending::any(frame, e == 0);
+}
+
+void Share2D::work(bool a_first) {
+    for (;;) {
+        bool any = false;
+        for (int k = 0; k < 2 && !any; k++) {
+            const int e = a_first ? k : 1 - k;
+            const bool a = e == 0;
+            int was = 0;
+            if (ready[e].compare_exchange_strong(was, 1)) remember(*f, a), ready[e] = 2;  // (its memory first: beyond2d.h)
+            else if (was == 1) continue;  // (another is at it, and goes on with its lines)
+            const int piece = sends[e] ? k_last - k_first : k_piece;  // (whole, when its memory is another at each line)
+            const int from = next[e].fetch_add(piece);
+            if (from >= k_last) continue;
+            any = true;
+            bool in_step = false;
+            std::optional<Sending> sending;
+            if (sends[e]) sending.emplace(*f, a);
+            for (int line = from; line < from + piece; line++) {
+                if (sending) sending->upto(std::min(line, 192));
+                // POWCNT1 bit 15: engine A on the top screen
+                const bool a_top = f->powcnt[std::clamp(line, 0, 191)] & 0x8000;
+                const int s = a == a_top ? 0 : 1;
+                const Around &ar = f->around[s];
+                if (line < -ar.y || line >= 192 + ar.y) {
+                    in_step = false;
+                    continue;
+                }
+                if (!in_step) affine_at(*f, a, std::clamp(line, 0, 192)), in_step = true;
+                const int at = (line + ar.y) * ar.w();
+                render_engine(*f, a, line, out[s] + at, has_aux ? aux[s] + at : nullptr, on[e][line + k_around_y], false, ar);
+            }
+        }
+        if (!any) return;
     }
 }
 
-void gpu2d_render(const Frame2D &f, u32 (*out)[256 * 192], u32 (*aux)[256 * 192]) {
-    gpu2d_render_engine(f, true, out, aux);
-    gpu2d_render_engine(f, false, out, aux);
+void Share2D::end() {
+    for (const bool a : {true, false}) {
+        if (!keeps(*f, a)) continue;
+        // is the colour behind everything seen? (Many games never let it be, and it is any)
+        const int s = shown_on(*f, a);
+        const Around &ar = f->around[s];
+        const u32 back = rgb(*(const u16 *)(f->palette + (a ? 0 : 0x400)) & 0x7fff) & 0xffffff;
+        int seen = 0;
+        for (int y = 0; y < 192; y += 4)
+            for (int x = y & 7; x < 256; x += 8) seen += (out[s][(y + ar.y) * ar.w() + ar.x + x] & 0xffffff) == back;
+        memory_of(a).back_seen = seen > 48 * 32 / 50;
+    }
+}
+
+void gpu2d_render(const Frame2D &f, u32 *const out[2], u32 *const aux[2]) {
+    Share2D all;
+    all.begin(f, out, aux);
+    all.work(true);
+    all.end();
 }
 
 }  // namespace ds

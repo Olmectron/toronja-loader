@@ -11,6 +11,7 @@
 
 #include "gpu/pica.h"
 #include "banner_dk_text.h"
+#include "filter_texts.h"
 #include "shader_text.h"
 #include "shadergen.h"
 
@@ -109,6 +110,7 @@ int main(int argc, char **argv) {
     bad += put(dir, false, shader_text::fsr_easu_fs, "the screens: FSR 1, the upscale");
     bad += put(dir, false, shader_text::fsr_rcas_fs, "the screens: FSR 1, the sharpening");
     bad += put(dir, false, shader_text::fsr_light_fs, "the screens: FSR 1, the lighter one");
+    for (const auto &f : filter_texts) bad += put(dir, false, shader_text::filter_fs(f.text), f.file);
     bad += put(dir, false, shader_text::overlay_fs, "the menu and frame rate");
     bad += put(dir, false, shader_text::depth_colour_fs, "a depth target as colour: the depth");
     bad += put(dir, false, shader_text::stencil_colour_fs, "a depth target as colour: the stencil");

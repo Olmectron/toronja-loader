@@ -144,8 +144,8 @@ extern "C" void nx_banner_gl_release() {
 extern "C" bool nx_banner_dk_open(void *native_window) {
     if (g) return true;
     g = new State;
-    setenv("MESA_SHADER_CACHE_DIR", "sdmc:/3ds-nx/mesa_cache", 0);  // (as gl_backend.cpp sets them: this screen's shaders are kept there too)
-    setenv("MESA_GLSL_CACHE_DIR", "sdmc:/3ds-nx/mesa_cache", 0);
+    setenv("MESA_SHADER_CACHE_DIR", CARD "/3ds-nx/mesa_cache", 0);  // (as gl_backend.cpp sets them: this screen's shaders are kept there too)
+    setenv("MESA_GLSL_CACHE_DIR", CARD "/3ds-nx/mesa_cache", 0);
     setenv("NVK_I_WANT_A_BROKEN_VULKAN_DRIVER", "1", 0);
     const char *why = nullptr;
     EGLConfig cfg{};

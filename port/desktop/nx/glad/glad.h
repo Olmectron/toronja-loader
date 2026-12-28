@@ -1,0 +1,227 @@
+// OpenGL's functions, each looked up when a context is there: the ones the renderer uses.
+#pragma once
+#ifndef APIENTRY
+#define APIENTRY __stdcall
+#define TORONJA_APIENTRY
+#endif
+#include <GL/glcorearb.h>
+#define GLAPIENTRY APIENTRY
+// name, its type
+#define TORONJA_GL(X) \
+    X(glActiveTexture, PFNGLACTIVETEXTUREPROC) \
+    X(glAttachShader, PFNGLATTACHSHADERPROC) \
+    X(glBeginTransformFeedback, PFNGLBEGINTRANSFORMFEEDBACKPROC) \
+    X(glBindBuffer, PFNGLBINDBUFFERPROC) \
+    X(glBindBufferBase, PFNGLBINDBUFFERBASEPROC) \
+    X(glBindBufferRange, PFNGLBINDBUFFERRANGEPROC) \
+    X(glBindProgramPipeline, PFNGLBINDPROGRAMPIPELINEPROC) \
+    X(glBindRenderbuffer, PFNGLBINDRENDERBUFFERPROC) \
+    X(glBindSampler, PFNGLBINDSAMPLERPROC) \
+    X(glBindTexture, PFNGLBINDTEXTUREPROC) \
+    X(glBindVertexArray, PFNGLBINDVERTEXARRAYPROC) \
+    X(glBlendColor, PFNGLBLENDCOLORPROC) \
+    X(glBlendEquation, PFNGLBLENDEQUATIONPROC) \
+    X(glBlendEquationSeparate, PFNGLBLENDEQUATIONSEPARATEPROC) \
+    X(glBlendFunc, PFNGLBLENDFUNCPROC) \
+    X(glBlendFuncSeparate, PFNGLBLENDFUNCSEPARATEPROC) \
+    X(glBlitFramebuffer, PFNGLBLITFRAMEBUFFERPROC) \
+    X(glBufferData, PFNGLBUFFERDATAPROC) \
+    X(glBufferSubData, PFNGLBUFFERSUBDATAPROC) \
+    X(glCheckFramebufferStatus, PFNGLCHECKFRAMEBUFFERSTATUSPROC) \
+    X(glClear, PFNGLCLEARPROC) \
+    X(glClearBufferfi, PFNGLCLEARBUFFERFIPROC) \
+    X(glClearBufferfv, PFNGLCLEARBUFFERFVPROC) \
+    X(glClearColor, PFNGLCLEARCOLORPROC) \
+    X(glClearDepthf, PFNGLCLEARDEPTHFPROC) \
+    X(glClientWaitSync, PFNGLCLIENTWAITSYNCPROC) \
+    X(glColorMask, PFNGLCOLORMASKPROC) \
+    X(glCompileShader, PFNGLCOMPILESHADERPROC) \
+    X(glCopyImageSubData, PFNGLCOPYIMAGESUBDATAPROC) \
+    X(glCreateProgram, PFNGLCREATEPROGRAMPROC) \
+    X(glCreateShader, PFNGLCREATESHADERPROC) \
+    X(glCreateShaderProgramv, PFNGLCREATESHADERPROGRAMVPROC) \
+    X(glCullFace, PFNGLCULLFACEPROC) \
+    X(glDebugMessageCallback, PFNGLDEBUGMESSAGECALLBACKPROC) \
+    X(glDeleteBuffers, PFNGLDELETEBUFFERSPROC) \
+    X(glDeleteFramebuffers, PFNGLDELETEFRAMEBUFFERSPROC) \
+    X(glDeleteProgram, PFNGLDELETEPROGRAMPROC) \
+    X(glDeleteProgramPipelines, PFNGLDELETEPROGRAMPIPELINESPROC) \
+    X(glDeleteSamplers, PFNGLDELETESAMPLERSPROC) \
+    X(glDeleteShader, PFNGLDELETESHADERPROC) \
+    X(glDeleteSync, PFNGLDELETESYNCPROC) \
+    X(glDeleteTextures, PFNGLDELETETEXTURESPROC) \
+    X(glDepthFunc, PFNGLDEPTHFUNCPROC) \
+    X(glDepthMask, PFNGLDEPTHMASKPROC) \
+    X(glDisable, PFNGLDISABLEPROC) \
+    X(glDisableVertexAttribArray, PFNGLDISABLEVERTEXATTRIBARRAYPROC) \
+    X(glDrawArrays, PFNGLDRAWARRAYSPROC) \
+    X(glDrawElements, PFNGLDRAWELEMENTSPROC) \
+    X(glDrawElementsBaseVertex, PFNGLDRAWELEMENTSBASEVERTEXPROC) \
+    X(glEnable, PFNGLENABLEPROC) \
+    X(glEnableVertexAttribArray, PFNGLENABLEVERTEXATTRIBARRAYPROC) \
+    X(glEndTransformFeedback, PFNGLENDTRANSFORMFEEDBACKPROC) \
+    X(glFenceSync, PFNGLFENCESYNCPROC) \
+    X(glFinish, PFNGLFINISHPROC) \
+    X(glFramebufferRenderbuffer, PFNGLFRAMEBUFFERRENDERBUFFERPROC) \
+    X(glFramebufferTexture2D, PFNGLFRAMEBUFFERTEXTURE2DPROC) \
+    X(glFrontFace, PFNGLFRONTFACEPROC) \
+    X(glGenBuffers, PFNGLGENBUFFERSPROC) \
+    X(glGenFramebuffers, PFNGLGENFRAMEBUFFERSPROC) \
+    X(glGenProgramPipelines, PFNGLGENPROGRAMPIPELINESPROC) \
+    X(glGenRenderbuffers, PFNGLGENRENDERBUFFERSPROC) \
+    X(glGenSamplers, PFNGLGENSAMPLERSPROC) \
+    X(glGenTextures, PFNGLGENTEXTURESPROC) \
+    X(glGenVertexArrays, PFNGLGENVERTEXARRAYSPROC) \
+    X(glGetBufferSubData, PFNGLGETBUFFERSUBDATAPROC) \
+    X(glGetError, PFNGLGETERRORPROC) \
+    X(glGetIntegerv, PFNGLGETINTEGERVPROC) \
+    X(glGetProgramInfoLog, PFNGLGETPROGRAMINFOLOGPROC) \
+    X(glGetProgramiv, PFNGLGETPROGRAMIVPROC) \
+    X(glGetShaderInfoLog, PFNGLGETSHADERINFOLOGPROC) \
+    X(glGetShaderiv, PFNGLGETSHADERIVPROC) \
+    X(glGetString, PFNGLGETSTRINGPROC) \
+    X(glGetStringi, PFNGLGETSTRINGIPROC) \
+    X(glGetUniformLocation, PFNGLGETUNIFORMLOCATIONPROC) \
+    X(glIsProgram, PFNGLISPROGRAMPROC) \
+    X(glLinkProgram, PFNGLLINKPROGRAMPROC) \
+    X(glLogicOp, PFNGLLOGICOPPROC) \
+    X(glMapBufferRange, PFNGLMAPBUFFERRANGEPROC) \
+    X(glPixelStorei, PFNGLPIXELSTOREIPROC) \
+    X(glReadPixels, PFNGLREADPIXELSPROC) \
+    X(glRenderbufferStorageMultisample, PFNGLRENDERBUFFERSTORAGEMULTISAMPLEPROC) \
+    X(glSamplerParameterf, PFNGLSAMPLERPARAMETERFPROC) \
+    X(glSamplerParameterfv, PFNGLSAMPLERPARAMETERFVPROC) \
+    X(glSamplerParameteri, PFNGLSAMPLERPARAMETERIPROC) \
+    X(glScissor, PFNGLSCISSORPROC) \
+    X(glShaderSource, PFNGLSHADERSOURCEPROC) \
+    X(glStencilFunc, PFNGLSTENCILFUNCPROC) \
+    X(glStencilMask, PFNGLSTENCILMASKPROC) \
+    X(glStencilOp, PFNGLSTENCILOPPROC) \
+    X(glTexImage2D, PFNGLTEXIMAGE2DPROC) \
+    X(glTexParameteri, PFNGLTEXPARAMETERIPROC) \
+    X(glTexStorage2D, PFNGLTEXSTORAGE2DPROC) \
+    X(glTexSubImage2D, PFNGLTEXSUBIMAGE2DPROC) \
+    X(glTransformFeedbackVaryings, PFNGLTRANSFORMFEEDBACKVARYINGSPROC) \
+    X(glUseProgram, PFNGLUSEPROGRAMPROC) \
+    X(glUseProgramStages, PFNGLUSEPROGRAMSTAGESPROC) \
+    X(glVertexAttrib4fv, PFNGLVERTEXATTRIB4FVPROC) \
+    X(glVertexAttribPointer, PFNGLVERTEXATTRIBPOINTERPROC) \
+    X(glViewport, PFNGLVIEWPORTPROC) \
+    X(glDrawBuffers, PFNGLDRAWBUFFERSPROC) \
+    X(glIsEnabled, PFNGLISENABLEDPROC) \
+    X(glGetFloatv, PFNGLGETFLOATVPROC) \
+    X(glGetBooleanv, PFNGLGETBOOLEANVPROC)
+#define X(name, type) extern type desktop_##name;
+TORONJA_GL(X)
+#undef X
+#define glActiveTexture desktop_glActiveTexture
+#define glAttachShader desktop_glAttachShader
+#define glBeginTransformFeedback desktop_glBeginTransformFeedback
+#define glBindBuffer desktop_glBindBuffer
+#define glBindBufferBase desktop_glBindBufferBase
+#define glBindBufferRange desktop_glBindBufferRange
+#define glBindProgramPipeline desktop_glBindProgramPipeline
+#define glBindRenderbuffer desktop_glBindRenderbuffer
+#define glBindSampler desktop_glBindSampler
+#define glBindTexture desktop_glBindTexture
+#define glBindVertexArray desktop_glBindVertexArray
+#define glBlendColor desktop_glBlendColor
+#define glBlendEquation desktop_glBlendEquation
+#define glBlendEquationSeparate desktop_glBlendEquationSeparate
+#define glBlendFunc desktop_glBlendFunc
+#define glBlendFuncSeparate desktop_glBlendFuncSeparate
+#define glBlitFramebuffer desktop_glBlitFramebuffer
+#define glBufferData desktop_glBufferData
+#define glBufferSubData desktop_glBufferSubData
+#define glCheckFramebufferStatus desktop_glCheckFramebufferStatus
+#define glClear desktop_glClear
+#define glClearBufferfi desktop_glClearBufferfi
+#define glClearBufferfv desktop_glClearBufferfv
+#define glClearColor desktop_glClearColor
+#define glClearDepthf desktop_glClearDepthf
+#define glClientWaitSync desktop_glClientWaitSync
+#define glColorMask desktop_glColorMask
+#define glCompileShader desktop_glCompileShader
+#define glCopyImageSubData desktop_glCopyImageSubData
+#define glCreateProgram desktop_glCreateProgram
+#define glCreateShader desktop_glCreateShader
+#define glCreateShaderProgramv desktop_glCreateShaderProgramv
+#define glCullFace desktop_glCullFace
+#define glDebugMessageCallback desktop_glDebugMessageCallback
+#define glDeleteBuffers desktop_glDeleteBuffers
+#define glDeleteFramebuffers desktop_glDeleteFramebuffers
+#define glDeleteProgram desktop_glDeleteProgram
+#define glDeleteProgramPipelines desktop_glDeleteProgramPipelines
+#define glDeleteSamplers desktop_glDeleteSamplers
+#define glDeleteShader desktop_glDeleteShader
+#define glDeleteSync desktop_glDeleteSync
+#define glDeleteTextures desktop_glDeleteTextures
+#define glDepthFunc desktop_glDepthFunc
+#define glDepthMask desktop_glDepthMask
+#define glDisable desktop_glDisable
+#define glDisableVertexAttribArray desktop_glDisableVertexAttribArray
+#define glDrawArrays desktop_glDrawArrays
+#define glDrawElements desktop_glDrawElements
+#define glDrawElementsBaseVertex desktop_glDrawElementsBaseVertex
+#define glEnable desktop_glEnable
+#define glEnableVertexAttribArray desktop_glEnableVertexAttribArray
+#define glEndTransformFeedback desktop_glEndTransformFeedback
+#define glFenceSync desktop_glFenceSync
+#define glFinish desktop_glFinish
+#define glFramebufferRenderbuffer desktop_glFramebufferRenderbuffer
+#define glFramebufferTexture2D desktop_glFramebufferTexture2D
+#define glFrontFace desktop_glFrontFace
+#define glGenBuffers desktop_glGenBuffers
+#define glGenFramebuffers desktop_glGenFramebuffers
+#define glGenProgramPipelines desktop_glGenProgramPipelines
+#define glGenRenderbuffers desktop_glGenRenderbuffers
+#define glGenSamplers desktop_glGenSamplers
+#define glGenTextures desktop_glGenTextures
+#define glGenVertexArrays desktop_glGenVertexArrays
+#define glGetBufferSubData desktop_glGetBufferSubData
+#define glGetError desktop_glGetError
+#define glGetIntegerv desktop_glGetIntegerv
+#define glGetProgramInfoLog desktop_glGetProgramInfoLog
+#define glGetProgramiv desktop_glGetProgramiv
+#define glGetShaderInfoLog desktop_glGetShaderInfoLog
+#define glGetShaderiv desktop_glGetShaderiv
+#define glGetString desktop_glGetString
+#define glGetStringi desktop_glGetStringi
+#define glGetUniformLocation desktop_glGetUniformLocation
+#define glIsProgram desktop_glIsProgram
+#define glLinkProgram desktop_glLinkProgram
+#define glLogicOp desktop_glLogicOp
+#define glMapBufferRange desktop_glMapBufferRange
+#define glPixelStorei desktop_glPixelStorei
+#define glReadPixels desktop_glReadPixels
+#define glRenderbufferStorageMultisample desktop_glRenderbufferStorageMultisample
+#define glSamplerParameterf desktop_glSamplerParameterf
+#define glSamplerParameterfv desktop_glSamplerParameterfv
+#define glSamplerParameteri desktop_glSamplerParameteri
+#define glScissor desktop_glScissor
+#define glShaderSource desktop_glShaderSource
+#define glStencilFunc desktop_glStencilFunc
+#define glStencilMask desktop_glStencilMask
+#define glStencilOp desktop_glStencilOp
+#define glTexImage2D desktop_glTexImage2D
+#define glTexParameteri desktop_glTexParameteri
+#define glTexStorage2D desktop_glTexStorage2D
+#define glTexSubImage2D desktop_glTexSubImage2D
+#define glTransformFeedbackVaryings desktop_glTransformFeedbackVaryings
+#define glUseProgram desktop_glUseProgram
+#define glUseProgramStages desktop_glUseProgramStages
+#define glVertexAttrib4fv desktop_glVertexAttrib4fv
+#define glVertexAttribPointer desktop_glVertexAttribPointer
+#define glViewport desktop_glViewport
+#define glDrawBuffers desktop_glDrawBuffers
+#define glIsEnabled desktop_glIsEnabled
+#define glGetFloatv desktop_glGetFloatv
+#define glGetBooleanv desktop_glGetBooleanv
+// The window's framebuffer, 0, is a picture of our own here (platform_win.cpp)
+void desktop_glBindFramebuffer(GLenum target, GLuint fb);
+void desktop_glDrawBuffer(GLenum buffer);
+void desktop_glReadBuffer(GLenum buffer);
+#define glBindFramebuffer desktop_glBindFramebuffer
+#define glDrawBuffer desktop_glDrawBuffer
+#define glReadBuffer desktop_glReadBuffer
+int gladLoadGL();

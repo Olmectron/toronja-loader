@@ -16,7 +16,7 @@ estimates and say so. Games are described by size, never named.
 | A decrypted copy of an encrypted file | `port/direct/install.cpp` |
 | The translator | `port/translator/`, run by `port/switch/prepare_game.cpp` |
 | The screens | `port/switch/games_menu.cpp` |
-| The icon in a Switch 1's HOME menu | `port/direct/home.cpp` (the files), `port/switch/home_switch.cpp` (their installation) |
+| The icon in a Switch 1's HOME menu | `port/direct/home.cpp` (the files), `home_picture.h` (its picture), `cover.cpp` (its covers on the net, by `port/switch/fetch_switch.cpp`), `port/switch/home_switch.cpp` (their installation); a Game Boy's pictures: `port/gba/opening.cpp`. Those in the list: `port/switch/list_covers.cpp` |
 
 A game is read in place: its RomFS inside its `.3ds` or `.cia`, an update's over it, a mod's files over both. What the console makes is a few
 MB in `3ds-nx/games/<title id>/` and the translated code, `code.nxm`. Its key is the program after its update and its code mods, so it is
@@ -52,7 +52,7 @@ Checked:
 | `--game`, `--options`, `--update`, `--set`, `--return`; leaving with the menu's keys | Switch 2 | |
 | nx2-flow's plugin: list, icons, banner, options, start, back to nx2-flow from the menus | Switch 2 (nx2-flow b34ef93, 16e93f9) | |
 | "Close game" straight back to nx2-flow | Switch 2 with drako3d: 5 times, the longest after 80 s of play. With OpenGL over Vulkan the renderer doesn't end, and it goes to HOME as before. Switch 1: **no**, off | |
-| HOME menu icon | **no** | same structure, hashes and signature as the PC tool's, which hacBrewPack makes |
+| HOME menu icon | Switch 1 (2026-12-26): a 3DS game's, a DS's and an Advance's installed, opened, closed back to HOME, installed again with another name, and taken out. The covers from the net: only on a PC, the console tried has no internet | same structure, hashes and signature as the PC tool's, which hacBrewPack makes |
 | The GodMode9 script | **no** (on a 3DS) | its commands against GodMode9's documentation |
 
 **The question.** Today the PC builds one NRO per game. Could there be a single NRO, built once, that takes any game and either
@@ -73,6 +73,13 @@ file chosen, and `main()` calls `ds_play` with it before any of the 3DS's runtim
 don't exist in that process. For a 3DS game, what changes is a larger file (0.3 MB): the large buffers of the DS's side are taken when one of its games starts.
 
 `tools/switch/build_ds.py --universal` still builds the DS's side alone, for tests.
+
+## The Game Boys' games in the same NRO
+
+`port/gba` ([its own README](../port/gba/README.md)) goes in the same way: `gba_part` leaves one object where everything but `gba_play` is local, with its own copy of deko3d or drako3d, and
+`main()` calls it with a `.gba`, `.gbc` or `.gb` before any of the 3DS's runtime starts. `port/direct/gb.cpp` finds them for the list. The
+shader compiler for the player's filters is the 3DS renderer's (`uam_compile_mem`). It makes the NRO 0.8 MB larger, and takes 0.04 MB of memory while
+another console's game is played.
 
 ## What depends on the game today
 

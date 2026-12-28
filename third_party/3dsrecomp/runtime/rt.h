@@ -113,6 +113,7 @@ inline bool lent(u32, u32) { return false; }
 
 // ---- dispatch
 const GuestEntry *dispatch_lookup(u32 addr);
+const GuestEntry *guest_table(u32 &count);  // all of it
 void set_game_code(const GuestEntry *entries, u32 count);  // (RECOMP_MODULES) the loaded game's table
 void set_game_cros(const GuestCro *cros, u32 count, bool has_static_module = false);  // (RECOMP_MODULES) its CRO modules' slots, if any
 void set_game_classes(const GuestClass *c, u32 count);     // (RECOMP_MODULES) its classes, if any

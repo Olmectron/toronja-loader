@@ -10,8 +10,13 @@
 //                                 width and height are then of the turned picture, 240 by 400 in its proportions)
 //     top = 0 0 1280 720 100 0 wide    the word after them: a top screen at 16:9, for a game whose camera is (below); in any other
 //                                 game it keeps its own 5:3 inside that rectangle
+//     picture = frame.png         a picture of the player's own around the screens (sdmc:/3ds-nx/layouts/pictures, or <game folder>/pictures):
+//     picture = frame.png front   and over them, so that the screens are seen through its holes
 //     wide = 1                    the game draws its top screen for 16:9 (a patch: tools/switch/wide.py, or a mod): every layout's
 //                                 top screen, the eight's too, then has those proportions
+//
+// Every game has the player's own too, sdmc:/3ds-nx/layouts/3ds.txt (a DS game, ds.txt), in the same form. Both files are written by the
+// editor in the game's menu (layout_editor.h). A DS game uses all this with its own two screens, both 256x192 (ds()).
 //
 // A screen drawn more than once costs one more textured rectangle each: nothing that shows in the frame rate.
 #pragma once
@@ -22,8 +27,20 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <sys/stat.h>
+
+#include "../card.h"
+#include "aspect.h"
 
 namespace layouts {
+
+// the screens are a DS's (set before anything else here is used)
+inline bool &ds() {
+    static bool d = false;
+    return d;
+}
+inline int across(int screen) { return ds() ? 256 : screen ? 320 : 400; }  // a screen's size in its own pixels
+inline int down(int) { return ds() ? 192 : 240; }
 
 struct Rect {
     int x, y, w, h;
@@ -59,9 +76,14 @@ struct Item {
         *px = r.x + u, *py = r.y + v;
     }
 };
+enum From { BUILT, GAME, OTHER, EVERY };  // whose a layout is: the program's; the game's (its layouts.txt); a mod's or a patch's; every game's
 struct Layout {
     std::string name;
     std::vector<Item> items;
+    From from = BUILT;
+    std::string picture;  // around the screens: a file's name, "" none
+    bool front = false;   // it goes over them
+    bool gone = false;    // deleted while the game runs: it keeps its place (other threads read the table) and isn't shown or saved
     // the bottom screen a point is on, for the touch screen (the one drawn last is on top); null: none
     const Item *bottom_at(int px, int py) const {
         for (size_t i = items.size(); i-- > 0;)
@@ -79,6 +101,7 @@ struct Layout {
 
 // A top screen drawn at 16:9 (a layout of a wide-screen patch, or the player's own): wider than its 5:3 by more than a rounding
 inline bool wide(const Layout &l) {
+    if (ds()) return false;
     for (const Item &it : l.items)
         if (it.screen == 0 && ((it.turn & 1) ? it.r.h * 100 > it.r.w * 172 : it.r.w * 100 > it.r.h * 172)) return true;
     return false;
@@ -95,9 +118,16 @@ inline int &patched_wide() {
     static int w = 0;
     return w;
 }
+// The menus' "Aspect ratio" (aspect.h), over every layout: at() gives them with the screens so. A 3DS's top screen goes from 5:3 to 16:9 (WIDER:
+// the vertex programs show more at the sides, pica.h's widen_of); a DS's two, only STRETCHED, as wide as the room beside them lets them be
+inline std::atomic<int> &shape() {
+    static std::atomic<int> s{aspect::ORIGINAL};
+    return s;
+}
+inline bool reshaped() { return ds() ? shape() == aspect::STRETCHED : shape() != aspect::ORIGINAL && !game_wide(); }
 // what the menus say in amber of a layout, or null
 inline const char *warning(const Layout &l) {
-    if (!wide(l)) return nullptr;
+    if (!wide(l) || (reshaped() && patched_wide() != 2)) return nullptr;  // (the row that made it so has said it)
     return game_wide() || patched_wide() == 2 ? "16:9: this game's picture is wider than it was made for. It can show graphical glitches, mostly at the sides."
                        : "16:9: this game isn't patched for it, so the picture is only stretched.";
 }
@@ -121,6 +151,7 @@ inline void reshape(Layout &l, size_t n, int a, int b) {
 }
 // the layouts as this game needs them, once they are all read
 inline void suit(std::vector<Layout> &t) {
+    if (ds()) return;
     for (Layout &l : t)
         for (size_t i = 0; i < l.items.size(); i++) {
             Item &it = l.items[i];
@@ -132,6 +163,36 @@ inline void suit(std::vector<Layout> &t) {
         }
 }
 
+// a screen at its own proportions (as near as whole numbers leave it)
+inline bool in_shape(const Item &it) {
+    const int a = it.turn & 1 ? it.r.h : it.r.w, b = it.turn & 1 ? it.r.w : it.r.h;
+    return ds() || it.screen ? a * 100 > b * 130 && a * 100 < b * 137 : a * 100 > b * 163 && a * 100 < b * 170;
+}
+// A DS's screen wider, up to 16:9: as much as there is room for at its sides, both alike, without covering a screen it left free
+inline void widen(Layout &l, size_t n) {
+    const Rect o = l.items[n].r;
+    const bool turned = l.items[n].turn & 1;
+    int more = turned ? std::min({(o.w * 16 / 9 - o.h) / 2, o.y, 720 - o.y - o.h}) : std::min({(o.h * 16 / 9 - o.w) / 2, o.x, 1280 - o.x - o.w});
+    for (size_t i = 0; i < l.items.size(); i++) {
+        const Rect &q = l.items[i].r;
+        const bool apart_x = q.x >= o.x + o.w || o.x >= q.x + q.w, apart_y = q.y >= o.y + o.h || o.y >= q.y + q.h;
+        if (i == n || (!apart_x && !apart_y)) continue;
+        // (half of what is between them: the other one is widened too)
+        if (turned ? !apart_x : !apart_y) more = std::min(more, (turned ? std::max(q.y - o.y - o.h, o.y - q.y - q.h) : std::max(q.x - o.x - o.w, o.x - q.x - q.w)) / 2);
+    }
+    if (more <= 0) return;
+    if (turned) l.items[n].r.y -= more, l.items[n].r.h += 2 * more;
+    else l.items[n].r.x -= more, l.items[n].r.w += 2 * more;
+}
+inline void change_shape(Layout &l) {
+    if (!l.picture.empty()) return;  // (the player's picture has a place made for each screen)
+    for (size_t i = 0; i < l.items.size(); i++) {
+        if (!in_shape(l.items[i])) continue;
+        if (ds()) widen(l, i);
+        else if (!l.items[i].screen) reshape(l, i, 16, 9);
+    }
+}
+
 // the same screens in the same places
 inline bool same(const Layout &a, const Layout &b) {
     auto equal = [](const Item &p, const Item &q) {
@@ -141,7 +202,7 @@ inline bool same(const Layout &a, const Layout &b) {
 }
 
 constexpr int BUILT_IN = 8;
-constexpr int MAX_LAYOUTS = 24;  // the eight, twelve of the player's own, the 16:9 patch's or a mod's, Hybrid and Overlay (a bit each in the options' r3_layouts; a menu row each)
+constexpr int MAX_LAYOUTS = 32;  // the eight, twenty of the player's own, the 16:9 patch's or a mod's, Hybrid and Overlay (a bit each in the options' r3_layouts; a menu row each)
 constexpr int MAX_ITEMS = 8;
 
 // 1280x720: the top screen is 400x240, the bottom 320x240
@@ -160,6 +221,19 @@ inline std::vector<Layout> &table() {
     };
     return t;
 }
+// a DS's eight in the same places' stead (load): both screens are 4:3
+inline std::vector<Layout> ds_built_in() {
+    return {
+        {"Side by side", {{0, {0, 120, 640, 480}}, {1, {640, 120, 640, 480}}}},
+        {"Large top", {{0, {0, 0, 960, 720}}, {1, {960, 480, 320, 240}}}},
+        {"Large bottom", {{1, {0, 0, 960, 720}}, {0, {960, 0, 320, 240}}}},
+        {"Stacked", {{0, {400, 0, 480, 360}}, {1, {400, 360, 480, 360}}}},
+        {"Top only", {{0, {160, 0, 960, 720}}}},
+        {"Bottom only", {{1, {160, 0, 960, 720}}}},
+        {"Book", {{0, {100, 0, 540, 720}, 100, 3}, {1, {640, 0, 540, 720}, 100, 3}}},  // (games played with the DS on its side)
+        {"Book, the other way", {{0, {640, 0, 540, 720}, 100, 1}, {1, {100, 0, 540, 720}, 100, 1}}},
+    };
+}
 inline int count() { return (int)table().size(); }
 // The two screens changed over (a button combination, or a stick's click): every layout has a second form with each screen in the
 // other's place, as large as it fits there in its own proportions. at() gives the form that is on.
@@ -171,16 +245,22 @@ inline std::vector<Layout> &swapped_table() {
     static std::vector<Layout> t;
     return t;
 }
+inline std::vector<Layout> &shaped_table(bool swapped) {  // both forms again, in the shape that is asked for (reshaped)
+    static std::vector<Layout> t[2];
+    return t[swapped];
+}
 inline const Layout &at(int i) {
     const size_t k = (size_t)std::clamp(i, 0, count() - 1);
-    return swapped() && k < swapped_table().size() ? swapped_table()[k] : table()[k];
+    const bool other = swapped() && k < swapped_table().size();
+    if (reshaped() && k < shaped_table(other).size()) return shaped_table(other)[k];
+    return other ? swapped_table()[k] : table()[k];
 }
 inline Item swap_item(const Item &it, bool alone) {
     Item o = it;
     o.screen = !it.screen, o.wide = false;
     const bool turned = it.turn & 1;
     const Rect in = alone ? Rect{0, 0, 1280, 720} : it.r;
-    int a = o.screen ? 4 : game_wide() ? 16 : 5, b = o.screen ? 3 : game_wide() ? 9 : 3;
+    int a = o.screen || ds() ? 4 : game_wide() ? 16 : 5, b = o.screen || ds() ? 3 : game_wide() ? 9 : 3;
     if (turned) std::swap(a, b);
     o.r.w = std::min(in.w, in.h * a / b), o.r.h = std::min(in.h, in.w * b / a);
     o.r.x = in.x + (in.w - o.r.w) / 2, o.r.y = in.y + (in.h - o.r.h) / 2;
@@ -191,11 +271,28 @@ inline Item swap_item(const Item &it, bool alone) {
 inline void make_swapped() {
     std::vector<Layout> &s = swapped_table();
     const std::vector<Layout> &t = table();
+    s.reserve(MAX_LAYOUTS);
     if (s.size() != t.size()) s.resize(t.size());
     for (size_t i = 0; i < t.size(); i++) {
         if (s[i].name != t[i].name) s[i].name = t[i].name;
+        s[i].picture = t[i].picture, s[i].front = t[i].front, s[i].from = t[i].from;
         if (s[i].items.size() != t[i].items.size()) s[i].items = t[i].items;
         for (size_t k = 0; k < t[i].items.size(); k++) s[i].items[k] = swap_item(t[i].items[k], t[i].items.size() == 1);
+    }
+    for (int other = 0; other < 2; other++) {
+        const std::vector<Layout> &from = other ? s : t;
+        std::vector<Layout> &to = shaped_table(other);
+        to.reserve(MAX_LAYOUTS);
+        if (to.size() != from.size()) to.resize(from.size());
+        for (size_t i = 0; i < from.size(); i++) {
+            Layout l = from[i];
+            change_shape(l);
+            Layout &o = to[i];
+            if (o.name != l.name) o.name = l.name;
+            o.picture = l.picture, o.front = l.front, o.from = l.from, o.gone = l.gone;
+            if (o.items.size() != l.items.size()) o.items = l.items;
+            else std::copy(l.items.begin(), l.items.end(), o.items.begin());
+        }
     }
 }
 // Overlay, one of the two every game gets after its own: the top screen as large as it goes and the bottom one over a corner of it.
@@ -221,8 +318,40 @@ inline void set_overlay(const Overlay &o) {
 }
 inline unsigned all_bits() { return count() >= 32 ? ~0u : (1u << count()) - 1; }
 
+// The layouts a game leaves out, by name: they aren't in the menu's choice, nor in the right stick's turn. As the options' bits (r3_layouts:
+// those it has) and as a line of its file, so that layouts made or taken away for every game move nobody's choices
+inline std::string left_out(unsigned bits) {
+    std::string s;
+    for (int i = 0; i < count() && i < 32; i++)
+        if (!(bits >> i & 1) && !table()[(size_t)i].gone) s += (s.empty() ? "" : "|") + table()[(size_t)i].name;
+    return s;
+}
+inline int named(const std::string &name, int guess = -1) {  // its place (guess: the one to take if it has that name), or -1
+    if (guess >= 0 && guess < count() && table()[(size_t)guess].name == name) return guess;
+    for (int i = 0; i < count(); i++)
+        if (table()[(size_t)i].name == name && !table()[(size_t)i].gone) return i;
+    return -1;
+}
+inline unsigned bits_without(const std::string &names) {
+    unsigned bits = all_bits();
+    for (size_t at = 0; at < names.size();) {
+        const size_t e = std::min(names.find('|', at), names.size());
+        if (const int i = named(names.substr(at, e - at)); i >= 0 && i < 32) bits &= ~(1u << i);
+        at = e + 1;
+    }
+    return bits ? bits : all_bits();
+}
+inline int step_shown(int from, int step, unsigned bits) {  // the next one the game has (from, if there is no other)
+    const int n = count();
+    for (int k = 1; k <= n; k++) {
+        const int i = ((from + step * k) % n + n) % n;
+        if (!table()[(size_t)i].gone && (i >= 32 || bits >> i & 1)) return i;
+    }
+    return from;
+}
+
 // One layouts.txt's layouts, after those there are. Returns how many were added; a line it can't read is skipped and said in `problems`.
-inline int add(const std::string &file, std::string *problems = nullptr) {
+inline int add(const std::string &file, std::string *problems = nullptr, From from = OTHER) {
     std::vector<Layout> &t = table();
     const size_t first = t.size();
     FILE *f = fopen(file.c_str(), "r");
@@ -237,13 +366,21 @@ inline int add(const std::string &file, std::string *problems = nullptr) {
         if (sscanf(p, " %15[a-z] = %127[^\r\n]", key, val) != 2) continue;
         if (!strcmp(key, "wide")) {
             game_wide() = atoi(val) != 0;
+        } else if (!strcmp(key, "picture") && t.size() > first) {
+            std::string v = val;
+            while (!v.empty() && (unsigned char)v.back() <= ' ') v.pop_back();
+            const bool front = v.size() > 6 && !v.compare(v.size() - 6, 6, " front");
+            if (front) v.resize(v.size() - 6);
+            while (!v.empty() && v.back() == ' ') v.pop_back();
+            if (v.find('/') == v.npos && v.find('\\') == v.npos && v.find("..") == v.npos) t.back().picture = v, t.back().front = front;
         } else if (!strcmp(key, "layout")) {
             if ((int)t.size() >= MAX_LAYOUTS) break;
             std::string name;
-            for (const char *c = val; *c && name.size() < 24; c++) name += (*c >= 32 && *c < 127) ? *c : '?';
+            for (const char *c = val; *c && name.size() < 24; c++) name += *c >= 32 && *c < 127 && *c != '|' ? *c : '?';
             while (!name.empty() && name.back() == ' ') name.pop_back();
             if (name.empty()) name = "Layout " + std::to_string(t.size() - BUILT_IN + 1);
-            t.push_back({name, {}});
+            t.push_back({name, {}, from});
+            t.back().items.reserve(MAX_ITEMS);  // (the editor adds to them while others read them)
             n++;
         } else if ((!strcmp(key, "top") || !strcmp(key, "bottom")) && t.size() > first) {
             Rect r{};
@@ -267,21 +404,60 @@ inline int add(const std::string &file, std::string *problems = nullptr) {
         }
     return n;
 }
+inline constexpr const char *k_folder = CARD "/3ds-nx/layouts";  // the player's own for every game, and their pictures
+inline std::string every_file() { return std::string(k_folder) + (ds() ? "/ds.txt" : "/3ds.txt"); }
+// The layouts of one of the player's two files, written again: the game's (its folder's layouts.txt), or every game's
+inline bool save(From from, const std::string &game_dir) {
+    if (from != GAME && from != EVERY) return false;
+    if (from == EVERY) mkdir(CARD "/3ds-nx", 0777), mkdir(k_folder, 0777);
+    const std::string file = from == GAME ? game_dir + "/layouts.txt" : every_file();
+    bool wide_line = false;  // (a mod's or the build tool's word about the game stays)
+    if (FILE *f = fopen(file.c_str(), "r")) {
+        char line[256];
+        int v = 0;
+        while (fgets(line, sizeof line, f)) wide_line |= sscanf(line, " wide = %d", &v) == 1 && v;
+        fclose(f);
+    }
+    std::string s = "# screen layouts in a picture of 1280x720: x y width height, opacity in per cent, degrees clockwise\n";
+    if (wide_line) s += "wide = 1\n";
+    for (const Layout &l : table()) {
+        if (l.from != from || l.items.empty() || l.gone) continue;
+        s += "\nlayout = " + l.name + "\n";
+        if (!l.picture.empty()) s += "picture = " + l.picture + (l.front ? " front\n" : "\n");
+        for (const Item &it : l.items) {
+            char b[96];
+            const int w = it.turn & 1 ? it.r.h : it.r.w, h = it.turn & 1 ? it.r.w : it.r.h;
+            snprintf(b, sizeof b, "%s = %d %d %d %d %d %d%s\n", it.screen ? "bottom" : "top", it.r.x, it.r.y, it.r.w, it.r.h, it.opacity, it.turn * 90,
+                     !ds() && !it.screen && w * 100 > h * 172 ? " wide" : "");
+            s += b;
+        }
+    }
+    const std::string part = file + ".new";
+    FILE *f = fopen(part.c_str(), "w");
+    if (!f) return false;
+    const bool ok = fwrite(s.data(), 1, s.size(), f) == s.size();
+    if (fclose(f) || !ok) return ::remove(part.c_str()), false;
+    ::remove(file.c_str());
+    return !rename(part.c_str(), file.c_str());
+}
+
 // The game's own layouts after the eight, then those a mod brings (<mod folder>/layouts.txt: a wide-screen patch needs the top screen
 // at 16:9, for one). After the game's own, so those keep their places in the options.
 inline int load(const std::string &game_dir, const std::string &mod_dir = {}, std::string *problems = nullptr) {
     std::vector<Layout> &t = table();
+    t.reserve(MAX_LAYOUTS);
+    if (ds()) t = ds_built_in(), t.reserve(MAX_LAYOUTS);
     t.resize(BUILT_IN);
     game_wide() = false;
-    add(game_dir + "/layouts.txt", problems);
+    add(game_dir + "/layouts.txt", problems, GAME);
     const size_t own = t.size();
     if (!mod_dir.empty()) add(mod_dir + "/layouts.txt", problems);
     if (patched_wide()) {
         game_wide() = patched_wide() == 1;
         const auto has = [&](const char *name) { return std::any_of(t.begin() + BUILT_IN, t.end(), [&](const Layout &l) { return l.name == name; }); };
         if (!has("16:9 with touch screen") && (int)t.size() < MAX_LAYOUTS)
-            t.push_back({"16:9 with touch screen", {{0, {0, 0, 1280, 720}, 100, 0, true}, {1, {960, 472, 288, 216}, 75, 0, false}}});
-        if (!has("16:9 top only") && (int)t.size() < MAX_LAYOUTS) t.push_back({"16:9 top only", {{0, {0, 0, 1280, 720}, 100, 0, true}}});
+            t.push_back({"16:9 with touch screen", {{0, {0, 0, 1280, 720}, 100, 0, true}, {1, {960, 472, 288, 216}, 75, 0, false}}, OTHER});
+        if (!has("16:9 top only") && (int)t.size() < MAX_LAYOUTS) t.push_back({"16:9 top only", {{0, {0, 0, 1280, 720}, 100, 0, true}}, OTHER});
     }
     // (a mod's that the game has already, by name: a 16:9 patch built in and the same one still on the card)
     for (size_t i = t.size(); i-- > own;)
@@ -303,13 +479,31 @@ inline int load(const std::string &game_dir, const std::string &mod_dir = {}, st
     // Hybrid and Overlay, after the rest: a game's options keep the layout as its place in the table, and the places taken stay so
     const auto has = [&](const char *name) { return std::any_of(t.begin(), t.end(), [&](const Layout &l) { return l.name == name; }); };
     const bool w = game_wide();
+    overlay_at() = -1;
+    if (ds()) {  // (these two, with one of the screens over a corner of the other: with more of the game shown there is room for it)
+        t.push_back({"Top, bottom in a corner", {{0, {160, 0, 960, 720}}, {1, {1000, 516, 256, 192}}}});
+        t.push_back({"Bottom, top in a corner", {{1, {160, 0, 960, 720}}, {0, {1000, 12, 256, 192}}}});
+        add(every_file(), problems, EVERY);
+        make_swapped();
+        return added;
+    }
     if (!has(k_hybrid) && (int)t.size() < MAX_LAYOUTS)
         t.push_back({k_hybrid, {{0, w ? Rect{0, 112, 880, 495} : Rect{0, 96, 880, 528}}, {0, w ? Rect{880, 97, 400, 225} : Rect{880, 90, 400, 240}},
                                 {1, w ? Rect{880, 322, 400, 300} : Rect{880, 330, 400, 300}}}});
-    overlay_at() = -1;
     if (!has(k_overlay) && (int)t.size() < MAX_LAYOUTS) {
         overlay_at() = (int)t.size();
         t.push_back({k_overlay, {{0, w ? Rect{0, 0, 1280, 720} : Rect{40, 0, 1200, 720}}, {1, overlay_rect({}), Overlay{}.opacity}}});
+    }
+    const size_t all = t.size();
+    add(every_file(), problems, EVERY);
+    if (t.size() > all) {
+        std::vector<Layout> own(t.begin() + (long)all, t.end());
+        suit(own);
+        std::move(own.begin(), own.end(), t.begin() + (long)all);
+        // (one that came with the game's build and is every game's now: once is enough)
+        for (size_t i = BUILT_IN; i < all; i++)
+            for (size_t j = all; j < t.size() && t[i].from == GAME; j++) t[i].gone |= t[i].name == t[j].name && t[i].picture == t[j].picture && same(t[i], t[j]);
+        for (size_t i = all; i < t.size(); i++) t[i].items.reserve(MAX_ITEMS);
     }
     make_swapped();
     return added;

@@ -3,6 +3,11 @@
 
 #include <algorithm>
 
+#if (defined(__x86_64__) || defined(__i386__)) && !defined(__SWITCH__)
+#define PC_CRYPTO 1
+#include <immintrin.h>
+#endif
+
 namespace direct {
 
 Hash sha256(const void *p, size_t n) {
@@ -33,7 +38,7 @@ static Key counter(const Key &iv, u64 blocks) {
     return c;
 }
 
-#ifdef __SWITCH__
+#if defined(__SWITCH__) && !defined(TORONJA_DESKTOP)
 Sha256::Sha256() { sha256ContextCreate(&c); }
 void Sha256::add(const void *p, size_t n) { sha256ContextUpdate(&c, p, n); }
 Hash Sha256::end() {
@@ -85,7 +90,44 @@ Sha256::Sha256() {
     memcpy(h, k, sizeof h);
 }
 
+#ifdef PC_CRYPTO
+// The processor's own instructions, where it has them: a game of 2.6 GB took two minutes and a half to decrypt without
+static const bool k_has_aes = __builtin_cpu_supports("aes") && __builtin_cpu_supports("sse4.1");
+static const bool k_has_sha = [] {
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(7), "c"(0));
+    return b >> 29 & 1 && __builtin_cpu_supports("sse4.1");
+}();
+
+__attribute__((target("sha,sse4.1"))) static void sha_block(u32 *h, const u8 *p) {
+    const __m128i turn = _mm_set_epi64x(0x0c0d0e0f08090a0bll, 0x0405060700010203ll);
+    // (the instructions want a b e f and c d g h together)
+    const __m128i dcba = _mm_loadu_si128((const __m128i *)h), hgfe = _mm_loadu_si128((const __m128i *)(h + 4));
+    const __m128i cdab = _mm_shuffle_epi32(dcba, 0xB1), efgh = _mm_shuffle_epi32(hgfe, 0x1B);
+    __m128i x = _mm_alignr_epi8(cdab, efgh, 8), y = _mm_blend_epi16(efgh, cdab, 0xF0);
+    const __m128i x0 = x, y0 = y;
+    __m128i w[4];
+    for (int i = 0; i < 16; i++) {
+        if (i < 4) w[i] = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(p + 16 * i)), turn);
+        else {
+            const __m128i a = w[i & 3], b = w[(i + 1) & 3], c = w[(i + 2) & 3], d = w[(i + 3) & 3];
+            w[i & 3] = _mm_sha256msg2_epu32(_mm_add_epi32(_mm_sha256msg1_epu32(a, b), _mm_alignr_epi8(d, c, 4)), d);
+        }
+        const __m128i k = _mm_add_epi32(w[i & 3], _mm_loadu_si128((const __m128i *)(k_k + 4 * i)));
+        y = _mm_sha256rnds2_epu32(y, x, k);
+        x = _mm_sha256rnds2_epu32(x, y, _mm_shuffle_epi32(k, 0x0E));
+    }
+    x = _mm_add_epi32(x, x0), y = _mm_add_epi32(y, y0);
+    const __m128i feba = _mm_shuffle_epi32(x, 0x1B), dchg = _mm_shuffle_epi32(y, 0xB1);
+    _mm_storeu_si128((__m128i *)h, _mm_blend_epi16(feba, dchg, 0xF0));
+    _mm_storeu_si128((__m128i *)(h + 4), _mm_alignr_epi8(dchg, feba, 8));
+}
+#endif
+
 void Sha256::block(const u8 *p) {
+#ifdef PC_CRYPTO
+    if (k_has_sha) return sha_block(h, p);
+#endif
     u32 w[64], s[8];
     for (int i = 0; i < 16; i++) w[i] = (u32)p[i * 4] << 24 | p[i * 4 + 1] << 16 | p[i * 4 + 2] << 8 | p[i * 4 + 3];
     for (int i = 16; i < 64; i++)
@@ -196,6 +238,44 @@ struct Aes {
         for (int j = 0; j < 16; j++) b[j] ^= r[j];
     }
 };
+
+#ifdef PC_CRYPTO
+#define WITH_AES __attribute__((target("aes,sse4.1")))
+struct Fast {  // the same with the processor's instructions, eight blocks at a time (they take their turns inside it)
+    __m128i k[11];
+    WITH_AES Fast(const Aes &a, bool back) {
+        for (int i = 0; i < 11; i++) k[i] = _mm_loadu_si128((const __m128i *)(a.r + 16 * i));
+        if (back) {
+            std::reverse(k, k + 11);
+            for (int i = 1; i < 10; i++) k[i] = _mm_aesimc_si128(k[i]);
+        }
+    }
+    WITH_AES void ctr(Key c, u8 *p, size_t n) const {  // whole blocks
+        u64 hi = 0, lo = 0;
+        for (int i = 0; i < 8; i++) hi = hi << 8 | c.b[i], lo = lo << 8 | c.b[8 + i];
+        while (n) {
+            const size_t m = std::min<size_t>(n / 16, 8);
+            __m128i v[8];
+            for (size_t i = 0; i < m; i++, hi += !++lo) v[i] = _mm_xor_si128(_mm_set_epi64x((s64)__builtin_bswap64(lo), (s64)__builtin_bswap64(hi)), k[0]);
+            for (int r = 1; r < 10; r++)
+                for (size_t i = 0; i < m; i++) v[i] = _mm_aesenc_si128(v[i], k[r]);
+            for (size_t i = 0; i < m; i++, p += 16, n -= 16)
+                _mm_storeu_si128((__m128i *)p, _mm_xor_si128(_mm_aesenclast_si128(v[i], k[10]), _mm_loadu_si128((const __m128i *)p)));
+        }
+    }
+    WITH_AES void cbc(const Key &iv, u8 *p, size_t n) const {
+        __m128i was = _mm_loadu_si128((const __m128i *)iv.b);
+        while (n >= 16) {
+            const size_t m = std::min<size_t>(n / 16, 8);
+            __m128i in[8], v[8];
+            for (size_t i = 0; i < m; i++) in[i] = _mm_loadu_si128((const __m128i *)(p + 16 * i)), v[i] = _mm_xor_si128(in[i], k[0]);
+            for (int r = 1; r < 10; r++)
+                for (size_t i = 0; i < m; i++) v[i] = _mm_aesdec_si128(v[i], k[r]);
+            for (size_t i = 0; i < m; i++, p += 16, n -= 16) _mm_storeu_si128((__m128i *)p, _mm_xor_si128(_mm_aesdeclast_si128(v[i], k[10]), was)), was = in[i];
+        }
+    }
+};
+#endif
 }  // namespace
 
 void aes_encrypt(const Key &k, u8 *p, size_t n) {
@@ -207,6 +287,12 @@ void aes_ctr(const Key &k, const Key &iv, u64 at, u8 *p, size_t n) {
     const Aes a(k);
     for (size_t done = 0; done < n;) {
         Key c = counter(iv, (at + done) / 16);
+#ifdef PC_CRYPTO
+        if (const size_t whole = (n - done) & ~(size_t)15; k_has_aes && whole && (at + done) % 16 == 0) {
+            Fast(a, false).ctr(c, p + done, whole), done += whole;
+            continue;
+        }
+#endif
         a.enc(c.b);
         for (size_t in = (at + done) % 16; in < 16 && done < n; in++) p[done++] ^= c.b[in];
     }
@@ -214,6 +300,9 @@ void aes_ctr(const Key &k, const Key &iv, u64 at, u8 *p, size_t n) {
 
 void aes_cbc_decrypt(const Key &k, const Key &iv, u8 *p, size_t n) {
     const Aes a(k);
+#ifdef PC_CRYPTO
+    if (k_has_aes) return Fast(a, true).cbc(iv, p, n);
+#endif
     Key was = iv;
     for (size_t o = 0; o + 16 <= n; o += 16) {
         Key now;

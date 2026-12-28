@@ -16,5 +16,7 @@ u64 installed_size(const Dump &d);  // what the copy needs on the card
 bool install(const Dump &d, const Keys &keys, const std::string &name, const std::string &folder, const Progress &progress, Installed &out, std::string &why);
 
 std::string file_name(const std::string &name);  // a title as a file's name: what a FAT card takes, in ASCII
+// A game that is another console's (Dump::inside) becomes the file that one's emulators take, a .gba or a .nds: where that goes
+std::string taken_out(const Dump &d, const std::string &name, const std::string &folder);
 
 }  // namespace direct

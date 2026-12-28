@@ -230,6 +230,11 @@ void sample(Ds &d) {
 
 }  // namespace
 
+void spu_reset() {
+    for (Channel &c : ch) c = {};
+    cycles_left = 0, npending = 0;
+}
+
 void spu_write(Ds &d, u32 a, u32 v, int) {
     const u32 o = a & 0xffe;
     if (o == 0x508) {  // the captures' controls (bit 7: start)

@@ -42,6 +42,11 @@
 #include "loader.h"
 #include "services/services.h"
 #include "shadergen.h"
+#include "trace.h"
+#include "output_size.h"
+#ifdef TORONJA_DESKTOP
+#include "../desktop/platform.h"
+#endif
 #include "shader_text.h"
 #include "leave_switch.h"
 #include "share_switch.h"
@@ -94,12 +99,15 @@ void APIENTRY gl_debug(GLenum source, GLenum type, GLuint id, GLenum severity, G
 
 void ring_init();  // below
 
+void output_first();  // below: the window's size
+
 bool make_context() {
-    mkdir("sdmc:/3ds-nx/mesa_cache", 0777);  // Mesa's own shader cache, if this build of it has one
-    setenv("MESA_SHADER_CACHE_DIR", "sdmc:/3ds-nx/mesa_cache", 0);
-    setenv("MESA_GLSL_CACHE_DIR", "sdmc:/3ds-nx/mesa_cache", 0);
+    mkdir(CARD "/3ds-nx/mesa_cache", 0777);  // Mesa's own shader cache, if this build of it has one
+    setenv("MESA_SHADER_CACHE_DIR", CARD "/3ds-nx/mesa_cache", 0);
+    setenv("MESA_GLSL_CACHE_DIR", CARD "/3ds-nx/mesa_cache", 0);
     // (--backend zink: OpenGL over NXVK's Vulkan driver, which refuses its device without this; nothing to switch-mesa's nouveau)
     setenv("NVK_I_WANT_A_BROKEN_VULKAN_DRIVER", "1", 0);
+    output_first();
     egl_display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     if (egl_display == EGL_NO_DISPLAY || !eglInitialize(egl_display, nullptr, nullptr)) {
         LOG("[gl] no EGL display (%x)\n", eglGetError());
@@ -186,6 +194,7 @@ bool make_context() {
 // instead of a black screen; the GPU thread takes it over at its first batch.
 void precompile_from_card();  // below: the stages the last sessions made, at the GPU thread's first GL work
 void make_uber_shaders();
+void warm_all();
 void async_start();
 void shader_wait_started();   // below: the method in the log, and its counts from here
 u32 init_scale();             // below: the internal resolution, for handheld or docked play
@@ -206,6 +215,9 @@ bool ensure_gl() {
     LOG("[gl] dynamic resolution: %s\n", dyn_mode ? "on" : "off");
     precompile_from_card();
     make_uber_shaders();
+#ifdef TORONJA_DESKTOP
+    warm_all();
+#endif
     async_start();
     shader_wait_started();
     return true;
@@ -365,7 +377,8 @@ std::string passthrough_vs() {
 // - each stage a session compiles is written down (sdmc:/3ds-nx/cache/<title>/stages.txt and the GLSL beside it), and the next start
 //   compiles all of them before the first frame, on the GPU thread: a longer black screen at the start, then no stutter where the game
 //   has been before.
-// Keys: a fragment state's (fs_key_words), a vertex program's (vs_variant_key; 0 the pass-through shader), and the pair's from the two.
+// Keys: a fragment shader's (its text's, fs_draw_key), a vertex program's (vs_variant_key; 0 the pass-through shader), and the pair's from
+// the two.
 u32 compiled, compile_fails;
 u64 compile_ns;  // time in glCreateShaderProgramv, for the log
 // The last sessions' shaders still to make while the game runs (preload_step), and how far that is, for the frontend's notice
@@ -383,7 +396,7 @@ inline u64 pair_key(u64 vkey, u64 fk) { return vkey ? vkey * 0x100000001b3ull ^ 
 
 std::unordered_map<u64, GLuint> vs_progs, fs_progs;  // separable stage programs by key (0: it failed)
 std::unordered_map<u64, GLuint> pipes;               // pipelines by pair
-std::unordered_map<u64, std::string> fs_sources;     // the GLSL of each fragment state met
+std::unordered_map<u64, std::string> fs_sources;     // the GLSL of each fragment shader met
 std::unordered_set<u64> on_card_vs, on_card_fs;      // stages in the card's list
 std::string cache_dir;                               // sdmc:/3ds-nx/cache/<title id>
 u32 skipped_draws, start_listed, start_done;         // for the log
@@ -424,12 +437,17 @@ void shader_wait_started() {  // (ensure_gl, after the start's own shaders)
         m == 4 ? (", " + std::to_string(wait_ms.load()) + " ms a frame").c_str() : "");
 }
 
+// (with no buffer of the C library's, which went to the card for each KB: 58 ms for the list of a game's states, console 2026-12-28)
 std::string read_text(const std::string &path) {
     std::string s;
     if (FILE *f = fopen(path.c_str(), "rb")) {
-        char buf[16384];
-        size_t n;
-        while ((n = fread(buf, 1, sizeof buf, f)) > 0) s.append(buf, n);
+        setvbuf(f, nullptr, _IONBF, 0);
+        size_t n, at = 0;
+        do {
+            s.resize(at + (256u << 10));
+            at += n = fread(&s[at], 1, s.size() - at, f);
+        } while (n == 256u << 10);
+        s.resize(at);
         fclose(f);
     }
     return s;
@@ -450,7 +468,10 @@ struct CardWrite {
 std::mutex cw_mu;
 std::condition_variable cw_cv;
 std::deque<CardWrite> cw_q;
-bool cw_started;
+bool cw_started, cw_busy;
+// Closing (card_threads_close): the thread that tidies the card's files stops between two of them, with this held
+std::mutex tidy_mu;
+bool tidy_stop;
 void *card_writer(void *) {
     svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3F);
     std::unordered_map<std::string, FILE *> open_files;  // the lists appended to, kept open
@@ -460,6 +481,7 @@ void *card_writer(void *) {
             std::unique_lock<std::mutex> lk(cw_mu);
             cw_cv.wait(lk, [] { return !cw_q.empty(); });
             q.swap(cw_q);
+            cw_busy = true;
         }
         std::unordered_set<FILE *> touched;
         for (CardWrite &w : q) {
@@ -477,6 +499,8 @@ void *card_writer(void *) {
             touched.insert(f);
         }
         for (FILE *f : touched) fflush(f);
+        std::lock_guard<std::mutex> lk(cw_mu);
+        cw_busy = false;
     }
 }
 void card_put(std::string path, std::string text, bool append) {
@@ -508,11 +532,27 @@ void card_list_add(char kind, u64 key) {
     snprintf(line, sizeof line, "%c %016llx\n", kind, (unsigned long long)key);
     card_put(cache_dir + "/stages.txt", line, true);
 }
+// a fragment stage's letter there: F with deko3d, G with OpenGL (another text for the same picture), by its text's key. The f of older
+// builds, for both, by its state's: card_list_read
+#ifdef DKGL
+constexpr char k_list_fs = 'F', k_list_other = 'G';
+#else
+constexpr char k_list_fs = 'G', k_list_other = 'F';
+#endif
+void card_list_add_stage(char kind, u64 key) { card_list_add(kind == 'f' ? k_list_fs : kind, key); }
 
 std::string stage_path(char kind, u64 k) {
     char b[48];
     snprintf(b, sizeof b, "/%cs_%016llx.glsl", kind, (unsigned long long)k);
     return cache_dir + b;
+}
+// a stage's text on the card. One of an older list may still have its older name (stages.old: tidy_card gives it the new one)
+std::unordered_map<u64, u64> fs_file_was;  // (filled at the start, before any other thread asks)
+std::string stage_text(char kind, u64 key) {
+    std::string s = read_text(stage_path(kind, key));
+    if (!s.empty() || kind != 'f') return s;
+    if (const auto was = fs_file_was.find(key); was != fs_file_was.end()) s = read_text(stage_path(kind, was->second));
+    return s.empty() ? read_text(stage_path(kind, key)) : s;  // (renamed between the two)
 }
 
 // a vertex stage as a separable program: GL wants gl_PerVertex declared for that
@@ -528,6 +568,7 @@ GLuint stage(GLenum type, const std::string &src, const char *what, u64 key) {
     if (prog) glGetProgramiv(prog, GL_LINK_STATUS, &ok);
     const u64 stage_ns = armTicksToNs(armGetSystemTick()) - t0;
     shader_waited(stage_ns);  // (the GPU thread's: for the log's shader wait line)
+    if (trace::on.load(std::memory_order_relaxed)) trace::add(trace::SHADER, 0, 0, trace::now() - stage_ns, trace::now());
     if (ok && sw_counting) sw_here_made++;
     {  // which ones hold the GPU thread up, for the next log (a frame is 16.7 ms)
         static u32 slow_said;
@@ -571,6 +612,7 @@ int dkgl_shader_pending(unsigned long long hash, int vertex);  // (dkgl.cpp) 1: 
 int dkgl_compile_wait(unsigned long long hash, int vertex, unsigned us);  // (dkgl.cpp) its turn next, waited for: 1 compiled
 extern unsigned dkgl_compiled_gen;  // (dkgl.cpp) grows when the console has compiled a shader
 void dkgl_wait(void);
+int dkgl_window(unsigned w, unsigned h);  // (dkgl.cpp) the window's size; 0: it couldn't be had
 }
 #define DK_TEXT_LOG LOG
 #define DK_TEXT_UNROLL dkgl_unroll_loops
@@ -580,19 +622,15 @@ std::unordered_map<u64, u64> dk_names[2];  // vertex, fragment
 // position (dk_vertex_text.h's dk_precise, a game's render.txt)
 int dk_vshape() { return dk_precise == 2 ? 7 : dk_precise ? 5 : 6; }  // (7: dk_precise 2)
 std::unordered_set<u64> dk_loop_keys;      // vertex programs the start doesn't make (dk_names_read)
-// the form of fragment states' GLSL, in the list as "F<form> key name". 1: shader_text::lean_fs's. The "f" lines of older builds name the
-// longer ones, which draw the same: a start uses them, and each one the game draws with is made again meanwhile, one at a time (lean_step)
+// the form of fragment states' GLSL, in the list as "F<form> key name". 1: shader_text::lean_fs's
 constexpr int DK_FSHAPE = 1;
-std::unordered_map<u64, u64> dk_long_names;  // those
-std::unordered_set<u64> lean_wanted;         // of the ones in use, those no draw has asked for yet
-std::deque<u64> lean_q;
+std::unordered_map<u64, u64> dk_wait_hash[2];  // vertex, fragment: stages asked for and not on the card, their shaders' names (dkgl.cpp's, by text)
 void dk_names_read() {
     const std::string list = read_text(cache_dir + "/dkmap.txt");
     for (size_t at = 0; at < list.size();) {
         const size_t end = list.find('\n', at);
         const std::string line = list.substr(at, end == std::string::npos ? std::string::npos : end - at);
         at = end == std::string::npos ? list.size() : end + 1;
-        char kind;
         unsigned long long key, name;
         int shape = 0;
         // (a vertex stage: "V<shape> key name", kept only from a build that shapes the GLSL as this one does, dk_vshape(). The old
@@ -602,34 +640,84 @@ void dk_names_read() {
             if (sscanf(line.c_str(), "V%d %llx %llx", &shape, &key, &name) == 3 && shape == dk_vshape()) dk_names[0][key] = name;
             continue;
         }
-        if (line[0] == 'F') {
-            if (sscanf(line.c_str(), "F%d %llx %llx", &shape, &key, &name) == 3 && shape == DK_FSHAPE) dk_names[1][key] = name;
-            continue;
-        }
-        if (sscanf(line.c_str(), "%c %llx %llx", &kind, &key, &name) == 3 && kind == 'f') dk_long_names[key] = name;
+        if (sscanf(line.c_str(), "F%d %llx %llx", &shape, &key, &name) == 3 && shape == DK_FSHAPE) dk_names[1][key] = name;
     }
 }
-// a stage the card's dkmap.txt names: asked for by that name (the pack has its bytes), its text never read from the card
-bool made_by_dk_name(char kind, u64 key) {
-    auto made = [&](const std::unordered_map<u64, u64> &names) {
-        const auto it = names.find(key);
-        if (it == names.end()) return false;
-        char name[32];
-        snprintf(name, sizeof name, "#dksh %016llx", (unsigned long long)it->second);
-        const char *np = name;
-        const GLuint prog = glCreateShaderProgramv(kind == 'v' ? GL_VERTEX_SHADER : GL_FRAGMENT_SHADER, 1, &np);
-        GLint ok = 0;
-        if (prog) glGetProgramiv(prog, GL_LINK_STATUS, &ok);
-        if (!ok) {
-            if (prog) glDeleteProgram(prog);
-            return false;
+// What writing a stage's text told, by the keys a draw has before the text, kept on the card for the next starts of this same build
+// (known.txt). The text is only for compiling: the first draw of each program and state in a session waited for one, 1 to 8 ms, that nobody
+// read when the stage was loaded already, and a scene's first picture for a dozen of them (50 ms of 74, a Switch 1, 2026-12-28).
+struct KnownVs {
+    u32 inputs;
+    std::vector<u8> loops;
+};
+std::unordered_map<u64, KnownVs> known_vs;    // a vertex program's key: what vp_shader takes from its text
+std::unordered_map<u64, u64> known_fs;        // a fragment state's own key: its text's (fs_draw_key)
+std::unordered_map<u64, u64> known_depth;     // a fragment stage's key: its alpha test's shader by name, 0 when it needs none (depth_program)
+std::string known_head;                       // the build, and the forms of text it writes. Empty: nothing is kept
+bool known_new;                               // the card's file is another build's, or isn't there: the first line starts it
+void known_read() {
+    known_vs.clear(), known_fs.clear(), known_depth.clear(), known_head.clear();
+    MemoryInfo mi = {};
+    u32 page;
+    if (cache_dir.empty() || dkgl_test || R_FAILED(svcQueryMemory(&mi, &page, (u64)&known_read))) return;
+    const u8 *const start = (const u8 *)mi.addr;  // the program's header, with its build id: another build may write other texts
+    if (mi.size < 0x80 || memcmp(start + 0x10, "NRO0", 4) != 0) return;
+    char line[160];
+    std::string head = "B ";
+    for (u32 i = 0; i < 20; i++) snprintf(line, sizeof line, "%02x", start[0x40 + i]), head += line;
+    snprintf(line, sizeof line, " %d %d %d %d", dk_vshape(), dk_flatten_ifs, dk_sel_form, dkgl_unroll_loops);
+    known_head = head + line;
+    const std::string list = read_text(cache_dir + "/known.txt");
+    known_new = list.compare(0, known_head.size() + 1, known_head + "\n") != 0;
+    if (known_new) return;
+    for (size_t at = known_head.size() + 1; at < list.size();) {
+        const size_t end = list.find('\n', at);
+        if (end == std::string::npos) break;  // (a line cut short)
+        const std::string l = list.substr(at, end - at);
+        at = end + 1;
+        unsigned long long key, name;
+        unsigned inputs;
+        int n = 0;
+        // (each line ends in " .", so that one cut short, and joined to the next session's first, isn't taken for a whole one)
+        if (l[0] == 'v' && sscanf(l.c_str(), "v %llx %x%n", &key, &inputs, &n) == 2 && n) {
+            KnownVs k{inputs, {}};
+            unsigned loop;
+            for (int used = 0; sscanf(l.c_str() + n, " %u%n", &loop, &used) == 1; n += used) k.loops.push_back((u8)loop);
+            if (!strcmp(l.c_str() + n, " .")) known_vs[key] = std::move(k);
+        } else if (sscanf(l.c_str() + 1, " %llx %llx%n", &key, &name, &n) == 2 && n && !strcmp(l.c_str() + 1 + n, " .")) {
+            if (l[0] == 's') known_fs[key] = name;
+            else if (l[0] == 'd') known_depth[key] = name;
         }
-        (kind == 'v' ? vs_progs : fs_progs)[key] = prog;
-        return true;
-    };
-    if (made(dk_names[kind == 'v' ? 0 : 1])) return true;
-    if (kind == 'v' || !made(dk_long_names)) return false;
-    lean_wanted.insert(key);
+    }
+    LOG("[gl] from this build's last sessions: %zu vertex programs, %zu fragment states and %zu alpha tests, whose texts aren't written again\n",
+        known_vs.size(), known_fs.size(), known_depth.size());
+}
+void known_put(const char *line) {
+    if (known_head.empty()) return;
+    if (known_new) card_put(cache_dir + "/known.txt", known_head + "\n", false);
+    known_new = false;
+    card_put(cache_dir + "/known.txt", line, true);
+}
+GLuint made_by_name(GLenum type, u64 hash) {
+    char name[32];
+    snprintf(name, sizeof name, "#dksh %016llx", (unsigned long long)hash);
+    const char *np = name;
+    const GLuint prog = glCreateShaderProgramv(type, 1, &np);
+    GLint ok = 0;
+    if (prog) glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (ok) return prog;
+    if (prog) glDeleteProgram(prog);
+    return 0;
+}
+// a stage the card's dkmap.txt names (a fragment stage's key is its name): asked for by that name (the pack has its bytes), its text never
+// read from the card
+bool made_by_dk_name(char kind, u64 key) {
+    const std::unordered_map<u64, u64> &names = dk_names[kind == 'v' ? 0 : 1];
+    const auto it = names.find(key);
+    if (it == names.end() && kind == 'v') return false;
+    const GLuint prog = made_by_name(kind == 'v' ? GL_VERTEX_SHADER : GL_FRAGMENT_SHADER, it == names.end() ? key : it->second);
+    if (!prog) return false;
+    (kind == 'v' ? vs_progs : fs_progs)[key] = prog;
     return true;
 }
 void dk_names_add(char kind, u64 key, u64 name) {
@@ -664,6 +752,7 @@ GLuint stage_for(char kind, u64 key, const std::string &src) {
     m[key] = p;
 #ifdef DKGL
     if (p && key) dk_names_add(kind, key, dkgl_last_hash);
+    else if (key) dk_wait_hash[vertex ? 0 : 1][key] = dkgl_last_hash;
 #endif
     if (p) remember_on_card(kind, key, src);
     return p;
@@ -675,13 +764,14 @@ void remember_on_card(char kind, u64 key, const std::string &src) {
     if (key && !cache_dir.empty() && !card.count(key)) {
         card.insert(key);
         card_put(stage_path(kind, key), src, false);
-        card_list_add(kind, key);
+        card_list_add_stage(kind, key);
     }
 }
 
 // The pipeline for a pair: both stages, made on the spot if they haven't been. 0: a stage failed (the draw goes another way).
 GLuint program(u64 pkey, u64 vkey, const std::string *vs, u64 fk, const std::string &fs) {
     if (auto it = pipes.find(pkey); it != pipes.end()) return it->second;
+    trace::Timer timed(trace::STEP, trace::S_PAIR);
     static const std::string pass_vs = passthrough_vs();
     const GLuint v = stage_for('v', vkey, vkey ? *vs : pass_vs);
     const GLuint f = stage_for('f', fk, fs);
@@ -707,22 +797,21 @@ void bind_pipeline(GLuint pipe) {
 // Each fragment state met, as its key (fs_key_words), in the card's fs_keys.bin: records as the Wii U port's fs_log.bin has them (a
 // length, the key). tools/switch/dk_shaders.py pregen takes it to the PC, where tools/tev_to_log.py and tools/fs_variants.py make the
 // states the game's files say it will ask for and no run has reached yet, and their shaders are compiled before the console asks.
-void fs_key_log(const DrawState &ds, u64 fk) {
-    static std::unordered_set<u64> logged;
-    static bool opened;
+std::unordered_set<u64> fs_keys_logged;
+void fs_keys_read() {  // (at start: read when the first new state came, it was a stop in the middle of a game)
+    fs_keys_logged.clear();
     if (cache_dir.empty()) return;
-    if (!opened) {
-        opened = true;
-        const std::string path = cache_dir + "/fs_keys.bin", old = read_text(path);
-        for (size_t p = 0; p + 4 <= old.size();) {
-            u32 n;
-            memcpy(&n, old.data() + p, 4);
-            if (n > FS_KEY_WORDS * 4 || p + 4 + n > old.size()) break;
-            logged.insert(fnv64(old.data() + p + 4, n));
-            p += 4 + n;
-        }
+    const std::string old = read_text(cache_dir + "/fs_keys.bin");
+    for (size_t p = 0; p + 4 <= old.size();) {
+        u32 n;
+        memcpy(&n, old.data() + p, 4);
+        if (n > FS_KEY_WORDS * 4 || p + 4 + n > old.size()) break;
+        fs_keys_logged.insert(fnv64(old.data() + p + 4, n));
+        p += 4 + n;
     }
-    if (!logged.insert(fk).second) return;
+}
+void fs_key_log(const DrawState &ds, u64 fk) {
+    if (cache_dir.empty() || !fs_keys_logged.insert(fk).second) return;
     u32 w[FS_KEY_WORDS];
     const u32 n = fs_key_words(ds, w) * 4;
     std::string rec((const char *)&n, 4);
@@ -730,15 +819,69 @@ void fs_key_log(const DrawState &ds, u64 fk) {
     card_put(cache_dir + "/fs_keys.bin", std::move(rec), true);
 }
 
+// A fragment stage's key is its text's, so that states with one text have one stage. By the state's own key each was another: the shader
+// was there already, and the first draws of each took the uber shader until it was "made" again, one a frame. A game had met 1513 states
+// with some 210 shaders between them, and entering a place meant a dozen new twins at once: the GPU at 99%, 34 frames a second (the
+// user's console, 2026-12-28).
+u64 fs_text_key(const std::string &src) {
+#ifdef DKGL
+    if (src.compare(0, 12, "#version 430") == 0) {  // (dkgl.cpp names it as the 450 one, find_shader)
+        std::string same = src;
+        same[10] = '5';
+        return fnv64(same.data(), same.size());
+    }
+#endif
+    return fnv64(src.data(), src.size());
+}
+std::unordered_map<u64, u64> fs_state_keys, fs_live_keys;  // the text's key by the state's, and by that of the state as its text is made
+u64 fs_state_last, fs_draw_last;                           // (the last draw's: most often this one's too)
+std::string fs_text(const DrawState &live) { return for_gl(gen_fs_glsl(live), true); }
+bool stage_made(char kind, u64 key) {
+    const std::unordered_map<u64, GLuint> &m = kind == 'v' ? vs_progs : fs_progs;
+    const auto it = m.find(key);
+    return it != m.end() && it->second;
+}
+u64 fs_draw_key(const DrawState &ds) {
+    const u64 own = fs_key_of(ds);
+    if (own == fs_state_last && fs_draw_last) return fs_draw_last;
+    auto it = fs_state_keys.find(own);
+#ifdef DKGL
+    if (it == fs_state_keys.end())
+        if (const auto k = known_fs.find(own); k != known_fs.end() && stage_made('f', k->second)) it = fs_state_keys.emplace(own, k->second).first;
+#endif
+    if (it == fs_state_keys.end()) {
+        fs_key_log(ds, own);
+        // from the state without what the shader never reads (fs_normal: operands a combiner's operation ignores, wrap modes with no
+        // border) and without the stages whose result nothing reads (fs_live)
+        const DrawState live = fs_live(fs_normal(ds));
+        const auto [l, first] = fs_live_keys.try_emplace(fs_key_of(live));
+        if (first) {
+            trace::Timer t(trace::STEP, trace::S_FRAGMENT_TEXT);
+            std::string src = fs_text(live);
+            l->second = fs_text_key(src);
+            fs_sources.try_emplace(l->second, std::move(src));
+        }
+        it = fs_state_keys.emplace(own, l->second).first;
+#ifdef DKGL
+        if (known_fs.emplace(own, l->second).second) {
+            char line[64];
+            snprintf(line, sizeof line, "s %016llx %016llx .\n", (unsigned long long)own, (unsigned long long)l->second);
+            known_put(line);
+        }
+#endif
+    }
+    fs_state_last = own;
+    return fs_draw_last = it->second;
+}
 const std::string &fs_source(const DrawState &ds, u64 fk) {
     auto it = fs_sources.find(fk);
     if (it != fs_sources.end()) return it->second;
-    fs_key_log(ds, fk);
-    // from the state without what the shader never reads (fs_normal: operands a combiner's operation ignores, wrap modes with no
-    // border): states that differ only in those have one text, and with deko3d, where a shader is found by its text, one shader.
-    // game K asked for 251 new ones in a session, most of them such twins (console, 2026-11-23).
-    // (and without the stages whose result nothing reads, fs_live)
-    return fs_sources[fk] = for_gl(gen_fs_glsl(fs_live(fs_normal(ds))), true);
+    return fs_sources[fk] = fs_text(fs_live(fs_normal(ds)));
+}
+// for program(), which reads it only if the stage isn't made
+const std::string &fs_source_to_make(const DrawState &ds, u64 fk) {
+    static const std::string made;
+    return stage_made('f', fk) ? made : fs_source(ds, fk);
 }
 
 // The uber fragment shaders (shadergen's gen_uber_fs): every combiner setting read from uniforms, as gx2_backend uses them for a state
@@ -797,11 +940,20 @@ bool uber_fits(const DrawState &ds) {
 }
 
 // a state's key, and whether it draws with the uber shader this time
+GLuint fs_request(const DrawState &ds, u64 fk);  // (below)
 u64 fs_choice(const DrawState &ds, bool *uber) {
-    const u64 fk = fs_key_of(ds);
+    const u64 fk = fs_draw_key(ds);
     *uber = false;
-    // (its own shader that couldn't be made, 0, is the uber shader's too: with deko3d that's one the PC hasn't compiled yet)
-    const auto own = fs_progs.find(fk);
+    // (its own shader that couldn't be made, 0, is the uber shader's too: with deko3d that's one still to be compiled)
+    auto own = fs_progs.find(fk);
+#ifdef DKGL
+    // asking for one holds nothing up here: it is in memory, or goes to the console's compiler. So the first draw asks, and all that a
+    // picture lacks are asked for in it (one a frame before, the last ones a third of a second later)
+    if (own == fs_progs.end()) {
+        if (fs_request(ds, fk)) return fk;
+        own = fs_progs.find(fk);
+    }
+#endif
     if ((own != fs_progs.end() && own->second) || uber_variant(ds) == N_UBER || !uber_fits(ds)) return fk;
     *uber = true;
     if (own == fs_progs.end() && fs_pending_set.insert(fk).second) {
@@ -811,7 +963,7 @@ u64 fs_choice(const DrawState &ds, bool *uber) {
         if (!fs_sources.count(fk)) fs_source(ds, fk);
         if (!cache_dir.empty() && on_card_fs.insert(fk).second) {  // in the card's list now: the next start makes its own shader
             card_put(stage_path('f', fk), fs_source(ds, fk), false);
-            card_list_add('f', fk);
+            card_list_add_stage('f', fk);
         }
     }
     return fk;
@@ -862,6 +1014,39 @@ EGLContext async_ctx = EGL_NO_CONTEXT;
 std::unordered_set<u64> async_queued[2];  // vertex, fragment: given to the thread and not back yet (the GPU thread's)
 u32 async_bg_out;                         // of those, from the list
 
+#ifdef TORONJA_DESKTOP
+// A PC's driver makes a stage's GPU code after its first draw, on a thread of its own, and the next swap waits for it: 4.9 s at a new
+// scene (AMD's, 2026-12-23). So the first draw is this thread's, in its own context, and the stage is given back once that is done.
+std::atomic<GLuint> warm_other[2];  // what a vertex and a fragment stage are drawn with
+std::atomic<bool> warm_fresh;
+void warm_here(char kind, GLuint prog) {
+    static GLuint fbo, tex, wvao, pipe;
+    if (warm_fresh.exchange(false)) fbo = 0;
+    const GLuint other = warm_other[kind == 'v' ? 0 : 1];
+    if (!other) return;
+    if (!fbo) {
+        glGenTextures(1, &tex);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glGenFramebuffers(1, &fbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+        glGenVertexArrays(1, &wvao);
+        glBindVertexArray(wvao);
+        glGenProgramPipelines(1, &pipe);
+        glViewport(0, 0, 1, 1);
+    }
+    glUseProgramStages(pipe, GL_VERTEX_SHADER_BIT, kind == 'v' ? prog : other);
+    glUseProgramStages(pipe, GL_FRAGMENT_SHADER_BIT, kind == 'v' ? other : prog);
+    glBindProgramPipeline(pipe);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    // (asked for now and then, not glFinish: the driver would hold the other context's swap for as long)
+    const GLsync done = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    while (glClientWaitSync(done, GL_SYNC_FLUSH_COMMANDS_BIT, 0) == GL_TIMEOUT_EXPIRED) svcSleepThread(2000000);
+    glDeleteSync(done);
+}
+#endif
+
 void *async_main(void *) {
     svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3E);  // below the game's threads (0x3B) and the GPU thread
     eglBindAPI(EGL_OPENGL_API);
@@ -881,7 +1066,7 @@ void *async_main(void *) {
             q.pop_front();
         }
         if (j.src.empty()) {
-            j.src = read_text(stage_path(j.kind, j.key));
+            j.src = stage_text(j.kind, j.key);
             if (j.kind == 'f') j.src = shader_text::lean_fs(std::move(j.src));
         }
         if (j.src.empty() || (j.bg && card_text_foreign(j.src))) {  // (no text on the card for this GL after all: given back as not tried)
@@ -902,6 +1087,13 @@ void *async_main(void *) {
             if (prog) glDeleteProgram(prog);
             prog = 0;
         }
+#ifdef TORONJA_DESKTOP
+        const u64 t1 = armTicksToNs(armGetSystemTick());
+        if (prog) warm_here(j.kind, prog);
+        if (static const bool times = getenv("TORONJA_GL_TIMES"); times)
+            LOG("[gl times] %c stage %016llx: %llu ms, its first draw %llu ms (%zu letters)\n", j.kind, (unsigned long long)j.key, (unsigned long long)((t1 - t0) / 1000000),
+                (unsigned long long)((armTicksToNs(armGetSystemTick()) - t1) / 1000000), text.size());
+#endif
         // (no glFinish: Mesa compiles and links on the CPU, done when the call returns, and a finish here touched the screen's fences,
         // which nouveau shares between contexts without a lock: game K closed with an error 30 s in, 2026-12-03)
         const u64 ns = armTicksToNs(armGetSystemTick()) - t0;
@@ -968,7 +1160,7 @@ void async_publish(AsyncDone &d, bool warm = true) {
         if (d.prog && m[d.key] != d.prog) glDeleteProgram(d.prog);
         return;
     }
-    if (d.prog && warm) async_warm(d.kind, d.prog);
+    if (!k_desktop && d.prog && warm) async_warm(d.kind, d.prog);  // (a PC's: drawn with already, warm_here)
     m[d.key] = d.prog;
     if (!d.prog) {
         compile_fails++;
@@ -1049,6 +1241,37 @@ void make_uber_shaders() {
     LOG("[gl] the uber shader's %u forms made in %llu ms\n", N_UBER, (unsigned long long)((armTicksToNs(armGetSystemTick()) - t0) / 1000000));
 }
 
+#ifdef TORONJA_DESKTOP
+// The first draws of what was made before the game starts (warm_here), behind the same bar
+void warm_all() {
+    static const std::string pass_vs = passthrough_vs();
+    const GLuint pass = stage_for('v', 0, pass_vs);
+    const u64 t0 = armTicksToNs(armGetSystemTick());
+    std::vector<std::pair<char, GLuint>> all;
+    for (const GLuint p : uber_fs)
+        if (p) all.push_back({'f', p});
+    for (const auto &[k, p] : fs_progs)
+        if (p) all.push_back({'f', p});
+    const GLuint first = all.empty() ? 0 : all[0].second;
+    for (const auto &[k, p] : vs_progs)
+        if (p && k) all.push_back({'v', p});
+    warm_other[0] = first, warm_other[1] = pass;
+    eglSwapInterval(egl_display, 0);
+    u32 i = 0;
+    for (const auto &[kind, p] : all) {
+        loading_screen(i++, (u32)all.size());
+        warm_here(kind, p);
+    }
+    glBindVertexArray(vao);
+    glBindProgramPipeline(0);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    state_valid = pipe_valid = false;
+    warm_fresh = true;  // (its objects are this context's: the thread makes its own)
+    eglSwapInterval(egl_display, switch_vsync() ? 1 : 0);
+    LOG("[gl] %zu shaders drawn with once, in %llu ms\n", all.size(), (unsigned long long)((armTicksToNs(armGetSystemTick()) - t0) / 1000000));
+}
+#endif
+
 // each frame: what the thread finished goes into the maps, and what's waiting goes to it. false: stages are made here (as before)
 bool async_step() {
     const int st = async_state.load();
@@ -1087,6 +1310,9 @@ bool async_step() {
         async_publish(d);
     }
     if (async_state.load() != 2) return true;  // (the test isn't back: what's waiting waits)
+#ifdef TORONJA_DESKTOP
+    warm_other[0] = uber_fs[0], warm_other[1] = vs_progs.count(0) ? vs_progs[0] : 0;
+#endif
     if (!async_wanted()) return false;         // (the menu's shader_wait back at 0: what the thread had is taken in above, the rest is made here)
     for (auto &[key, src] : vs_pending)
         if (!vs_progs.count(key)) async_push('v', key, std::move(src), false);
@@ -1131,18 +1357,13 @@ int wait_now() {
     return 0;
 }
 
-#ifdef DKGL
-std::unordered_map<u64, u64> dk_wait_hash;  // fragment states asked for and not on the card: their shaders' names (dkgl.cpp's, by text)
-#endif
 // a state's shader asked for, for the first time: the program if it is there at once (deko3d: the pack has it), else 0 and it is
 // with the background thread. Into the card's list either way, as fs_choice puts a state the uber shader stands in for.
 GLuint fs_request(const DrawState &ds, u64 fk) {
     const std::string &src = fs_source(ds, fk);
     remember_on_card('f', fk, src);
 #ifdef DKGL
-    const GLuint p = stage_for('f', fk, src);  // (loaded from the pack, or to dkgl.cpp's compile thread: compile_later)
-    if (!p) dk_wait_hash[fk] = dkgl_last_hash;
-    return p;
+    return stage_for('f', fk, src);  // (loaded from the pack, or to dkgl.cpp's compile thread: compile_later)
 #else
     async_push('f', fk, src, false);
     return 0;
@@ -1151,8 +1372,8 @@ GLuint fs_request(const DrawState &ds, u64 fk) {
 // whether the background still has it: one it gave up (failed) or never took is not waited for
 bool fs_in_background(u64 fk) {
 #ifdef DKGL
-    const auto it = dk_wait_hash.find(fk);
-    return it != dk_wait_hash.end() && dkgl_shader_pending(it->second, 0) == 1;
+    const auto it = dk_wait_hash[1].find(fk);
+    return it != dk_wait_hash[1].end() && dkgl_shader_pending(it->second, 0) == 1;
 #else
     return async_queued[1].count(fk) != 0;
 #endif
@@ -1196,8 +1417,8 @@ GLuint fs_wait(const DrawState &ds, u64 fk) {
     const u64 t0 = armTicksToNs(armGetSystemTick()), budget = wait_budget_ns;
     GLuint p = 0;
 #ifdef DKGL
-    const auto it = dk_wait_hash.find(fk);
-    if (it != dk_wait_hash.end() && dkgl_compile_wait(it->second, 0, (unsigned)(budget / 1000))) {
+    const auto it = dk_wait_hash[1].find(fk);
+    if (it != dk_wait_hash[1].end() && dkgl_compile_wait(it->second, 0, (unsigned)(budget / 1000))) {
         fs_progs.erase(fk);  // (kept as not made: asked for again, it is loaded from what the thread compiled)
         p = stage_for('f', fk, fs_source(ds, fk));
     }
@@ -1271,9 +1492,24 @@ GLuint depth_program(const DrawState &ds, u64 fk) {
     const auto [it, first] = depth_programs.try_emplace(fk);
     DepthProgram &x = it->second;
     if (x.prog || x.never || (!first && dkgl_shader_pending(x.hash, 0) == 1)) return x.prog;
+    const auto known = known_depth.find(fk);
+    if (first && known != known_depth.end()) {
+        if (!known->second) {
+            x.never = true;
+            return 0;
+        }
+        if ((x.prog = made_by_name(GL_FRAGMENT_SHADER, known->second))) return x.prog;
+    }
+    const auto note = [&](u64 name) {
+        if (!known_depth.emplace(fk, name).second) return;
+        char line[64];
+        snprintf(line, sizeof line, "d %016llx %016llx .\n", (unsigned long long)fk, (unsigned long long)name);
+        known_put(line);
+    };
     const std::string text = shader_text::alpha_only_fs(fs_source(ds, fk));
     if (text.empty()) {
         x.never = true;
+        note(0);
         return 0;
     }
     const char *p = text.c_str();
@@ -1281,36 +1517,24 @@ GLuint depth_program(const DrawState &ds, u64 fk) {
     x.hash = dkgl_last_hash;
     GLint ok = 0;
     if (made) glGetProgramiv(made, GL_LINK_STATUS, &ok);
+    if (ok) note(x.hash);
     if (ok) return x.prog = made;
     if (made) glDeleteProgram(made);
     if (!dkgl_shader_pending(x.hash, 0)) x.never = true;  // (nothing compiles here, or it can't be)
     return 0;
 }
 #endif
-// a draw with a state whose shader is an older build's longer one: its text, for lean_step
-void lean_note([[maybe_unused]] const DrawState &ds, [[maybe_unused]] u64 fk) {
-#ifdef DKGL
-    if (lean_wanted.empty() || !lean_wanted.erase(fk)) return;
-    fs_source(ds, fk);
-    lean_q.push_back(fk);
-#endif
-}
 FsPick fs_pick(const DrawState &ds) {
     const int m = wait_now();
-    if (!m) {
-        const FsPick was = fs_as_before(ds);
-        lean_note(ds, was.fk);
-        return was;
-    }
-    FsPick r{fs_key_of(ds), FS_OWN, 0};
-    lean_note(ds, r.fk);
+    if (!m) return fs_as_before(ds);
+    FsPick r{fs_draw_key(ds), FS_OWN, 0};
     const auto own = fs_progs.find(r.fk);
     GLuint p = own != fs_progs.end() ? own->second : 0;
     if (own == fs_progs.end()) p = fs_request(ds, r.fk);
 #ifdef DKGL
     else if (!p) {  // (compiled since: loaded now, not at the frame's end)
-        const auto h = dk_wait_hash.find(r.fk);
-        if (h != dk_wait_hash.end() && dkgl_shader_pending(h->second, 0) == 2) {
+        const auto h = dk_wait_hash[1].find(r.fk);
+        if (h != dk_wait_hash[1].end() && dkgl_shader_pending(h->second, 0) == 2) {
             fs_progs.erase(r.fk);
             p = stage_for('f', r.fk, fs_source(ds, r.fk));
         }
@@ -1345,26 +1569,30 @@ GLuint pick_pipeline(const FsPick &pick, const DrawState &ds, u64 vkey, const st
     if (pick.how == FS_UBER) return uber_pipeline(vkey, vs, uber_variant(ds));
     if (pick.how == FS_LIKE) return program(pair_key(vkey, pick.like), vkey, vs, pick.like, made);
     if (!vkey) return program_for(ds);  // (triangles the CPU shaded: the state's text only if the pipeline isn't made)
-    return program(pair_key(vkey, pick.fk), vkey, vs, pick.fk, fs_source(ds, pick.fk));
+    return program(pair_key(vkey, pick.fk), vkey, vs, pick.fk, fs_source_to_make(ds, pick.fk));
 }
 
 // one of the states the uber shader stands in for gets its own (gl_present, each frame)
 bool compile_pending() {  // true: it made one
     if (async_step()) return false;  // (the compile thread makes them: the list's go to it too, preload_step)
 #ifdef DKGL
-    // A shader the console compiled (dkgl.cpp's compile thread) is on the card now: what failed for want of one is tried again, the
-    // fragment states through the list below, the vertex programs as their draws come (gl_draw), the pipelines as they're asked for.
+    // Shaders the console compiled (dkgl.cpp's compile thread) since the last look: the fragment stages now, all of them, the vertex programs
+    // as their draws come (gl_draw), the pipelines as they're asked for. Those still with the compiler are left alone (every one was
+    // asked for again at each that was ready, one a frame, and the ready one waited behind them).
     static unsigned gen_seen;
     if (const unsigned gen = __atomic_load_n(&dkgl_compiled_gen, __ATOMIC_ACQUIRE); gen != gen_seen) {
         gen_seen = gen;
-        for (auto it = vs_progs.begin(); it != vs_progs.end();) it = it->second ? std::next(it) : vs_progs.erase(it);
-        for (auto it = fs_progs.begin(); it != fs_progs.end();) {
-            if (it->second) {
-                ++it;
-                continue;
-            }
-            fs_pending.push_back(it->first);
-            it = fs_progs.erase(it);
+        auto state = [](int fragment, u64 key) {  // (as dkgl_shader_pending's; 2 too for one that nobody has asked for by its text)
+            const auto h = dk_wait_hash[fragment].find(key);
+            return h == dk_wait_hash[fragment].end() ? 2 : dkgl_shader_pending(h->second, !fragment);
+        };
+        for (auto it = vs_progs.begin(); it != vs_progs.end();) it = it->second || state(0, it->first) == 1 ? std::next(it) : vs_progs.erase(it);
+        std::vector<u64> ready;
+        for (const auto &[key, prog] : fs_progs)
+            if (!prog && state(1, key) == 2) ready.push_back(key);
+        for (const u64 key : ready) {
+            fs_progs.erase(key);
+            if (const auto src = fs_sources.find(key); src != fs_sources.end() && stage_for('f', key, src->second)) dk_wait_hash[1].erase(key);
         }
         for (auto it = pipes.begin(); it != pipes.end();) it = it->second ? std::next(it) : pipes.erase(it);
     }
@@ -1389,48 +1617,26 @@ bool compile_pending() {  // true: it made one
     return false;
 }
 
+// a stage of the card's list from its text there; false: it isn't made (the game's draw does, from its own text)
+bool made_from_card(char kind, u64 key) {
+    std::string src = stage_text(kind, key);
 #ifdef DKGL
-// The longer fragment shaders of an older build's cache (dk_long_names), made again in fewer instructions while the game draws with them:
-// each frame, when nothing else waits for a shader, one is asked of the compile thread or, compiled, takes its place.
-void lean_step() {
-    static u64 waiting, waiting_hash;
-    static u32 done;
-    if (!waiting) {
-        if (lean_q.empty()) return;
-        waiting = lean_q.front(), waiting_hash = 0;
-        lean_q.pop_front();
-    } else if (dkgl_shader_pending(waiting_hash, 0) == 1) {
-        return;
-    }
-    const u64 fk = waiting;
-    const auto src = fs_sources.find(fk);
-    const auto prog = fs_progs.find(fk);
-    if (src == fs_sources.end() || prog == fs_progs.end()) {  // (the caches reset meanwhile)
-        waiting = 0;
-        return;
-    }
-    const char *p = src->second.c_str();
-    const GLuint made = glCreateShaderProgramv(GL_FRAGMENT_SHADER, 1, &p);
-    GLint ok = 0;
-    if (made) glGetProgramiv(made, GL_LINK_STATUS, &ok);
-    if (!ok) {
-        if (made) glDeleteProgram(made);
-        // (with the compile thread now; asked for already, or nothing compiles here: the longer one stays)
-        if (waiting_hash || !dkgl_shader_pending(dkgl_last_hash, 0)) waiting = 0;
-        else waiting_hash = dkgl_last_hash;
-        return;
-    }
-    dk_names_add('f', fk, dkgl_last_hash);
-    prog->second = made;  // (the other stays loaded: a list the GPU still has may draw with it)
-    for (auto &kv : pipes)
-        if (kv.second) glDeleteProgramPipelines(1, &kv.second);
-    pipes.clear();
-    state_valid = pipe_valid = false;
-    waiting = 0;
-    if (++done == 1 || done % 50 == 0)
-        LOG("[gl] %u of an older build's fragment shaders made again in fewer instructions, %u asked for\n", done, (unsigned)lean_q.size());
-}
+    if (kind == 'v' && src.find("for (int it") != std::string::npos) return false;  // (as dk_names_read: made when a draw asks)
 #endif
+    if (kind == 'f') src = shader_text::lean_fs(std::move(src));  // (an older build's text)
+    if (src.empty() || card_text_foreign(src)) {
+        card_stage_dropped(kind, key);
+        return false;
+    }
+    if (kind == 'f') {  // (the other renderer's text for the same picture has another key here)
+        const u64 here = fs_text_key(src);
+        if (here != key && fs_progs.count(here)) return true;
+        key = here;
+    }
+    if (stage_for(kind, key, src)) return true;
+    card_stage_dropped(kind, key);
+    return false;
+}
 
 // The last sessions' shaders, one a frame, while the game already runs (preload = 1), as Dusklight's pipeline cache has it on the Switch
 // (github.com/HayatoG/dusklight: known pipelines compiled in the background, a notice with the count, what isn't ready drawn later):
@@ -1460,18 +1666,7 @@ void preload_step() {
             async_push(kind, key, std::string(), true);
             continue;
         }
-        std::string src = read_text(stage_path(kind, key));
-        if (src.empty()) continue;
-        if (kind == 'f') src = shader_text::lean_fs(std::move(src));  // (an older build's text)
-#ifdef DKGL
-        if (kind == 'v' && src.find("for (int it") != std::string::npos) continue;  // (as dk_names_read: made when a draw asks)
-#endif
-        if (card_text_foreign(src)) {
-            card_stage_dropped(kind, key);
-            continue;
-        }
-        if (stage_for(kind, key, src)) start_done++;
-        else card_stage_dropped(kind, key);
+        if (made_from_card(kind, key)) start_done++;
         // (one that Mesa compiles takes far longer than this, so it's one a frame; ones only loaded, with deko3d, go several a frame)
         if (armTicksToNs(armGetSystemTick()) - t0 > 3000000) break;
     }
@@ -1486,21 +1681,62 @@ void preload_step() {
 
 // for triangles the CPU shaded: the pass-through vertex shader
 GLuint program_for(const DrawState &ds) {
-    const u64 fk = fs_key_of(ds), pk = pair_key(0, fk);
+    const u64 fk = fs_draw_key(ds), pk = pair_key(0, fk);
     if (auto it = pipes.find(pk); it != pipes.end()) return it->second;
-    return program(pk, 0, nullptr, fk, fs_source(ds, fk));
+    return program(pk, 0, nullptr, fk, fs_source_to_make(ds, fk));
 }
 
 // at start (metal_init): where the card's list is
 void prepare_cache() {
     char dir[64];
-    snprintf(dir, sizeof dir, "sdmc:/3ds-nx/cache/%016llx", (unsigned long long)g_game.program_id);
-    mkdir("sdmc:/3ds-nx/cache", 0777);
+    snprintf(dir, sizeof dir, CARD "/3ds-nx/cache/%016llx", (unsigned long long)g_game.program_id);
+    mkdir(CARD "/3ds-nx/cache", 0777);
     mkdir(dir, 0777);
     cache_dir = dir;
 #ifdef DKGL
     snprintf(dkgl_game_pack, sizeof dkgl_game_pack, "%s", dir);  // (dkgl.cpp: the game's own shader pack, there)
 #endif
+}
+
+// The window's size (output_size.h), where the renderer can change it (dkgl.cpp's; with OpenGL it stays at 1280x720).
+int win_w = 1280, win_h = 720;
+std::atomic<int> output_lines{0};  // 0: the display's own
+void output_take(int w, int h) {
+#ifdef DKGL
+    if (dkgl_window(w, h)) win_w = w, win_h = h;
+    LOG("[gl] the picture goes out at %dx%d%s\n", win_w, win_h, win_h == h ? "" : ": a larger one couldn't be made");
+#elif defined(TORONJA_DESKTOP)
+    desktop::surface_size(win_w = w, win_h = h);
+    LOG("[gl] the picture is %dx%d\n", win_w, win_h);
+#else
+    (void)w, (void)h;
+#endif
+}
+void output_first() {
+    int w, h;
+    output::size(output_lines.load(), &w, &h);
+    output_take(w, h);
+}
+// before each picture: whether its size is still the right one (asked twice a second, and at once when something changed)
+void output_step() {
+    static int docked = -1, asked = -1, refused = 0;
+    static u64 next;
+    const int d = appletGetOperationMode() == AppletOperationMode_Console, a = output_lines.load();
+    if (d == docked && a == asked && g_frame < next) return;
+    if (d != docked || a != asked) refused = 0;
+    docked = d, asked = a, next = g_frame + 30;
+    int w, h;
+    output::size(output_lines.load(), &w, &h);
+    if (output::slowest_us > 5000) LOG("[gl] the system took %.1f ms to tell the display's size\n", output::slowest_us.exchange(0) / 1000.0);
+    if (h == win_h || h == refused) return;
+    output_take(w, h);
+    if (h != win_h) refused = h;
+}
+// a place of the 1280x720 picture in the window's pixels
+int win_x(int x) { return (x * win_w + 640) / 1280; }
+int win_y(int y) { return (y * win_h + 360) / 720; }
+void window_scissor(int x, int y, int w, int h) {  // (y from the top)
+    glScissor(win_x(x), win_h - win_y(y + h), win_x(x + w) - win_x(x), win_y(y + h) - win_y(y));
 }
 
 // A progress bar while the card's shaders are made (half a minute of black screen otherwise): a bar and "made / all" in seven-segment
@@ -1512,7 +1748,7 @@ void loading_screen(u32 done, u32 total) {
     if (done && done < total && t - last < 250000000ull) return;
     last = t;
     auto rect = [](int x, int y, int w, int h, float r, float g, float b) {  // y from the top
-        glScissor(x, 720 - y - h, w, h);
+        window_scissor(x, y, w, h);
         glClearColor(r, g, b, 1);
         glClear(GL_COLOR_BUFFER_BIT);
     };
@@ -1536,7 +1772,7 @@ void loading_screen(u32 done, u32 total) {
         } while (v);
     };
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glViewport(0, 0, 1280, 720);
+    glViewport(0, 0, win_w, win_h);
     glDisable(GL_SCISSOR_TEST);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glClearColor(0, 0, 0, 1);
@@ -1554,35 +1790,155 @@ void loading_screen(u32 done, u32 total) {
     eglSwapBuffers(egl_display, egl_surface);
 }
 
-// the GPU thread's first GL work: every stage the last sessions compiled, before the game draws anything
-void precompile_from_card() {
-    const std::string list = read_text(cache_dir + "/stages.txt");
-#ifdef DKGL
-    dk_names_read();
-#endif
+// The files of an older list's fragment stages, "was now" for each in stages.old: the first of each text takes its new name, the others go.
+// On a thread of its own while the game runs, a file at a time; what is left when it closes, at the next start
+void *tidy_card(void *) {
+    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3F);
+    // (its own copy of the place: the process may go on to another game)
+    const std::string dir = cache_dir, path = dir + "/stages.old", list = read_text(path);
+    auto file = [&](unsigned long long key) {
+        char b[48];
+        snprintf(b, sizeof b, "/fs_%016llx.glsl", key);
+        return dir + b;
+    };
+    u32 gone = 0;
+    svcSleepThread(20000000000ull);  // (not among the game's first loads)
+    for (size_t at = 0; at < list.size();) {
+        const size_t end = std::min(list.find('\n', at), list.size());
+        unsigned long long was, now;
+        const bool ok = sscanf(list.substr(at, end - at).c_str(), "%llx %llx", &was, &now) == 2;
+        at = end + 1;
+        if (!ok || was == now) continue;
+        const std::string from = file(was), to = file(now);
+        struct stat st;
+        {
+            std::lock_guard<std::mutex> lk(tidy_mu);
+            if (tidy_stop) return nullptr;
+            if (stat(from.c_str(), &st) != 0) continue;
+            if (stat(to.c_str(), &st) == 0) gone += remove(from.c_str()) == 0;
+            else rename(from.c_str(), to.c_str());
+        }
+        svcSleepThread(30000000);
+    }
+    std::lock_guard<std::mutex> lk(tidy_mu);
+    if (tidy_stop) return nullptr;
+    remove(path.c_str());
+    LOG("[gl] %u shader texts that said what another does taken off the card\n", gone);
+    return nullptr;
+}
+// The stages the card's list has. An older list has its fragment stages by their states' keys (f): those get their texts', one line for
+// each, and the list is written again.
+std::vector<std::pair<char, u64>> card_list_read() {
+    const std::string path = cache_dir + "/stages.txt", next = cache_dir + "/stages.new", old = cache_dir + "/stages.old";
+    const std::string pairs = cache_dir + "/programs.txt";
+    struct stat st;
+    if (stat(path.c_str(), &st) != 0) rename(next.c_str(), path.c_str());  // (closed between the two halves of the change below)
     std::vector<std::pair<char, u64>> todo;
-    size_t at = 0;
-    while (at < list.size()) {
-        const size_t end = list.find('\n', at);
-        const std::string line = list.substr(at, end == std::string::npos ? std::string::npos : end - at);
-        at = end == std::string::npos ? list.size() : end + 1;
+    std::vector<u64> by_state;
+    std::unordered_set<u64> seen, others;  // (others: the other renderer's)
+    auto lines = [](const std::string &text, auto &&each) {
+        for (size_t at = 0; at < text.size();) {
+            const size_t end = std::min(text.find('\n', at), text.size());
+            each(text.substr(at, end - at).c_str());
+            at = end + 1;
+        }
+    };
+    auto have = [&](char kind, u64 key) {
+        if ((kind == 'v' ? on_card_vs : on_card_fs).insert(key).second) todo.push_back({kind, key});
+    };
+    lines(read_text(path), [&](const char *l) {
         char kind;
         unsigned long long key;
-        if (sscanf(line.c_str(), "%c %llx", &kind, &key) != 2 || (kind != 'v' && kind != 'f')) continue;
-        std::unordered_set<u64> &card = kind == 'v' ? on_card_vs : on_card_fs;
-        if (card.insert(key).second) todo.push_back({kind, key});
-    }
-    // the list of pairs an earlier build kept (programs.txt: pair, vertex, fragment), its shaders' files named as these are
-    const std::string pairs = read_text(cache_dir + "/programs.txt");
-    for (size_t at = 0; at < pairs.size();) {
-        const size_t end = pairs.find('\n', at);
-        const std::string line = pairs.substr(at, end == std::string::npos ? std::string::npos : end - at);
-        at = end == std::string::npos ? pairs.size() : end + 1;
+        if (sscanf(l, "%c %llx", &kind, &key) != 2) return;
+        if (kind == 'v' || kind == k_list_fs) have(kind == 'v' ? 'v' : 'f', key);
+        else if (kind == k_list_other) others.insert(key);
+        else if (kind == 'f' && seen.insert(key).second) by_state.push_back(key);
+    });
+    // the list of pairs an earlier build kept (pair, vertex, fragment), its shaders' files named as these are
+    lines(read_text(pairs), [&](const char *l) {
         unsigned long long pk, v, f;
-        if (sscanf(line.c_str(), "%llx %llx %llx", &pk, &v, &f) != 3) continue;
-        if (v && on_card_vs.insert(v).second) todo.push_back({'v', v});
-        if (on_card_fs.insert(f).second) todo.push_back({'f', f});
+        if (sscanf(l, "%llx %llx %llx", &pk, &v, &f) != 3) return;
+        if (v) have('v', v);
+        if (seen.insert(f).second) by_state.push_back(f);
+    });
+    if (!by_state.empty()) {
+        std::string moved;
+        char line[64];
+        u32 i = 0;
+        const size_t before = todo.size();
+        for (const u64 was : by_state) {
+            loading_screen(i++, (u32)by_state.size());
+            u64 now = 0;
+            bool other = false;
+#ifdef DKGL
+            if (const auto n = dk_names[1].find(was); n != dk_names[1].end()) now = n->second;  // (its text's: no need to read it)
+#endif
+            if (!now) {
+                std::string src = shader_text::lean_fs(read_text(stage_path('f', was)));
+                if (src.empty()) continue;
+                now = fs_text_key(src);
+                other = card_text_foreign(src);
+            }
+            snprintf(line, sizeof line, "%016llx %016llx\n", (unsigned long long)was, (unsigned long long)now);
+            moved += line;
+            if (other) others.insert(now);
+            else have('f', now);
+        }
+        std::string list;
+        for (const auto &[kind, key] : todo) {
+            snprintf(line, sizeof line, "%c %016llx\n", kind == 'f' ? k_list_fs : kind, (unsigned long long)key);
+            list += line;
+        }
+        for (const u64 key : others) {
+            snprintf(line, sizeof line, "%c %016llx\n", k_list_other, (unsigned long long)key);
+            list += line;
+        }
+        write_text(next, list);
+        if (FILE *f = fopen(old.c_str(), "ab")) {
+            fwrite(moved.data(), 1, moved.size(), f);
+            fclose(f);
+        }
+        remove(path.c_str());
+        rename(next.c_str(), path.c_str());
+        remove(pairs.c_str());
+#ifdef DKGL
+        std::string names;  // (the PC's tools read there which shaders of the pack are this game's)
+        lines(read_text(cache_dir + "/dkmap.txt"), [&](const char *l) {
+            if (l[0] == 'V') names += l, names += '\n';
+        });
+        dk_names[1].clear();
+        for (const u64 key : on_card_fs) {
+            dk_names[1][key] = key;
+            snprintf(line, sizeof line, "F%d %016llx %016llx\n", DK_FSHAPE, (unsigned long long)key, (unsigned long long)key);
+            names += line;
+        }
+        write_text(cache_dir + "/dkmap.txt", names);
+#endif
+        LOG("[gl] the card's list had %zu fragment states: %zu shaders between them\n", by_state.size(), todo.size() - before + others.size());
     }
+    if (stat(old.c_str(), &st) == 0) {
+        lines(read_text(old), [](const char *l) {
+            unsigned long long was, now;
+            if (sscanf(l, "%llx %llx", &was, &now) == 2 && was != now) fs_file_was.emplace(now, was);
+        });
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 64 << 10);
+        pthread_t t;
+        if (pthread_create(&t, &attr, tidy_card, nullptr) == 0) pthread_detach(t);
+        pthread_attr_destroy(&attr);
+    }
+    return todo;
+}
+
+// the GPU thread's first GL work: every stage the last sessions compiled, before the game draws anything
+void precompile_from_card() {
+#ifdef DKGL
+    dk_names_read();
+    known_read();
+#endif
+    fs_keys_read();
+    const std::vector<std::pair<char, u64>> todo = card_list_read();
     start_listed = (u32)todo.size();
     {  // whether this driver can hand a linked program back as bytes (glGetProgramBinary): kept on the card, they'd spare the compiling
         GLint formats = 0;
@@ -1606,6 +1962,7 @@ void precompile_from_card() {
     u32 i = 0, reshaped = 0;
     for (const auto &[kind, key] : todo) {
         loading_screen(i++, start_listed);
+        if (k_desktop && kind == 'v' && !switch_gpu_vs_mode()) continue;  // (made when a draw asks)
 #ifdef DKGL
         // (by name: game K's 1797 shaders came from the pack in 42 ms, and reading their texts from the card took this loop 20 s more,
         // console, 2026-12-03)
@@ -1625,18 +1982,7 @@ void precompile_from_card() {
             continue;
         }
 #endif
-        std::string src = read_text(stage_path(kind, key));
-        if (kind == 'f') src = shader_text::lean_fs(std::move(src));
-#ifdef DKGL
-        if (kind == 'v' && src.find("for (int it") != std::string::npos) continue;
-#endif
-        if (src.empty()) continue;
-        if (card_text_foreign(src)) {
-            card_stage_dropped(kind, key);
-            continue;
-        }
-        if (stage_for(kind, key, src)) start_done++;
-        else card_stage_dropped(kind, key);
+        if (made_from_card(kind, key)) start_done++;
     }
 #ifdef DKGL
     dkgl_compile_inline = 0;
@@ -1652,7 +1998,7 @@ void precompile_from_card() {
 u32 color_bpp(u32 cf) { return cf == 0 ? 4 : cf == 1 ? 3 : 2; }
 u32 depth_bpp(u32 df) { return df == 0 ? 2 : df == 2 ? 3 : 4; }
 
-// Internal resolution: every render target is drawn at `res_scale` times the 3DS's size (1 to 5), set by the frontend for handheld and docked
+// Internal resolution: every render target is drawn at `res_scale` times the 3DS's size (1 to 5; to 9 on the Switch 2), set by the frontend for handheld and docked
 // play (gl_set_scale). Guest memory always holds the 3DS's own size: uploads are scaled up and write-backs down on the GPU (blits).
 u32 res_scale = 1;
 // the GPU's own way for pictures the game makes into textures (transfer_to_target, padded_texture); off: memory and the CPU, as before
@@ -2488,6 +2834,7 @@ GLuint texture_for(const TexEntry *e, u32 *levels_out = nullptr) {
         tex_part_uploads++;
     }
     tex_upload_ns += now_ns() - t0;
+    if (trace::on.load(std::memory_order_relaxed)) trace::add(trace::TEXTURE, 1, 0, trace::now() - (now_ns() - t0), trace::now());
     t.hash = e->hash;
     t.repl = r;
     return t.id;
@@ -3039,7 +3386,7 @@ void log_draw(const DrawState &ds, const char *path, u32 count, u64 vkey, const 
                      ds.vp_x, ds.vp_y, ds.scissor_mode, ds.sc_x1, ds.sc_y1, ds.sc_x2, ds.sc_y2, ds.depth_test, ds.depth_func, ds.depth_write, ds.depth_scale,
                      ds.depth_offset, ds.wbuffer ? " w-buffer" : "", ds.blend, ds.eq_rgb, ds.eq_a, ds.sf_rgb, ds.df_rgb, ds.sf_a, ds.df_a, ds.blend_color,
                      ds.logic_op, ds.alpha_test, ds.alpha_func, ds.alpha_ref, ds.stencil, ds.cull, ds.color_mask, ds.fog, ds.fog_color, ds.lighting,
-                     ds.lighting ? ds.light.num_lights : 0, ds.tev_buf_color, (unsigned long long)fs_key_of(ds), (unsigned long long)vkey);
+                     ds.lighting ? ds.light.num_lights : 0, ds.tev_buf_color, (unsigned long long)fs_draw_key(ds), (unsigned long long)vkey);
     for (u32 k = 0; k < 3 && n < (int)sizeof b - 200; k++) {
         if (!ds.need_tex[k]) continue;
         const TexUnitState &t = ds.tex[k];
@@ -3161,6 +3508,9 @@ bool metal_init() {
     // made here and let go, for the GPU thread to take (ensure_gl): a failure now means the software renderer, not a black screen
     if (!make_context()) {
         LOG("[gl] the GPU renderer couldn't start: the software renderer draws instead\n");
+#ifdef TORONJA_DESKTOP
+        desktop::message("This PC's graphics driver has no OpenGL 4.3, so the processor draws the game instead: it will be slow.\n\nA newer driver, from the maker of the graphics card, may have it.");
+#endif
         return active = false;
     }
     GLint binary_formats = 0;
@@ -3171,6 +3521,22 @@ bool metal_init() {
     return active = true;
 }
 bool metal_active() { return active; }
+// Before the program ends: this file's threads that write to the card, stopped or done (at most half a second). A game closed while the
+// old list's files were being renamed was a data abort: _exit takes the card's file system away first, and newlib's rename asks for it
+// without a look at whether it's there (Switch 1, 2026-12-28).
+void card_threads_close() {
+    {
+        std::lock_guard<std::mutex> lk(tidy_mu);
+        tidy_stop = true;
+    }
+    for (int i = 0; i < 100; i++) {
+        {
+            std::lock_guard<std::mutex> lk(cw_mu);
+            if (cw_q.empty() && !cw_busy) return;
+        }
+        svcSleepThread(5000000);
+    }
+}
 // the end, on the thread that draws, once no other thread of this program runs: the GPU, the window and their memory given back
 // (leave_switch.cpp: another program is going to use this process)
 void switch_renderer_close() {
@@ -3318,6 +3684,7 @@ struct VpShader {
     bool checked = false;
     std::vector<u8> loop_ints;  // (deko3d) the integer registers its unrolled loops count to: unroll_loops
     std::string raw;  // (deko3d) its GLSL before dk_shape: for the test's other forms of it
+    bool known = false;  // (deko3d) from known.txt, its stage made already: no text
 };
 
 std::unordered_map<u64, VpShader> vps;
@@ -3467,10 +3834,20 @@ u32 hw_enabled;  // the attribute arrays enabled on hw_vao
 std::vector<u8> hw_vdata, hw_udata;
 
 // rounds: (deko3d) how many times its loops are written out, UNROLL or UNROLL_MORE, the second under a key of its own
+bool wide_form;  // the text vp_shader makes has uDraw.w, which narrows what is in perspective (gl_draw)
 const VpShader &vp_shader(const Gx2Draw &d, u64 key, int rounds = 0) {
     auto it = vps.find(key);
-    if (it != vps.end()) return it->second;
-    VpShader &v = vps[key];
+    if (it != vps.end() && !(it->second.known && vs_compare)) return it->second;
+#ifdef DKGL
+    if (const auto k = known_vs.find(key); k != known_vs.end() && stage_made('v', key) && !vs_compare && switch_gpu_vs_mode() != 2) {
+        VpShader &v = vps[key];
+        v.inputs = k->second.inputs, v.loop_ints = k->second.loops;
+        v.known = true, v.glsl = "// (its stage is made)";
+        return v;
+    }
+#endif
+    trace::Timer timed(trace::STEP, trace::S_VERTEX_TEXT);
+    VpShader &v = vps[key] = {};
     u32 bools = 0;
     for (u32 i = 0; i < 16; i++)
         if (g.vs.b[i]) bools |= 1u << i;
@@ -3496,7 +3873,9 @@ const VpShader &vp_shader(const Gx2Draw &d, u64 key, int rounds = 0) {
         LOG("[gl] gen_vs_glsl's position line has changed: the CPU shades vertex program entry %u\n", d.entry);
         return v;
     }
-    glsl.replace(p, from.size(), "gl_Position = vec4(p.x, p.y, 2.0 * (p.z * uDraw.x + uDraw.y * p.w) - p.w, p.w);");
+    glsl.replace(p, from.size(), wide_form ? "if (p.w != 1.0 && uDraw.w != 1.0) { float to = p.y * abs(uDraw.w); p.y = uDraw.w < 0.0 && abs(p.y) > 0.998 * p.w && abs(to) < p.w ? sign(p.y) * p.w : to; }\n"
+                                             "    gl_Position = vec4(p.x, p.y, 2.0 * (p.z * uDraw.x + uDraw.y * p.w) - p.w, p.w);"
+                                           : "gl_Position = vec4(p.x, p.y, 2.0 * (p.z * uDraw.x + uDraw.y * p.w) - p.w, p.w);");
 #ifndef DKGL
     if (const size_t pp = glsl.find("    vec4 p = vec4("); dk_precise && pp != std::string::npos) glsl.insert(pp + 4, "precise ");  // (dk_vertex_text.h's dk_precise_position)
 #endif
@@ -3506,12 +3885,19 @@ const VpShader &vp_shader(const Gx2Draw &d, u64 key, int rounds = 0) {
     remember_on_card('v', key, glsl);  // (as it is before dk_vertex_glsl: the next start shapes it as that build does)
     glsl = dk_vertex_glsl(glsl, v.loop_ints, &v.raw, d.entry, key, rounds ? rounds : UNROLL);
     if (glsl.empty()) return v;
+    if (known_vs.emplace(key, KnownVs{v.inputs, v.loop_ints}).second) {
+        char part[48];
+        snprintf(part, sizeof part, "v %016llx %x", (unsigned long long)key, v.inputs);
+        std::string line = part;
+        for (const u8 i : v.loop_ints) line += " " + std::to_string(i);
+        known_put((line + " .\n").c_str());
+    }
 #endif
     v.glsl = glsl;
     vp_count = vps.size();
     if (switch_gpu_vs_mode() == 2) {  // on the card before Mesa sees it: a crash in the compiler leaves the shader it was
         char path[96];
-        snprintf(path, sizeof path, "sdmc:/3ds-nx/vs_%016llx.glsl", (unsigned long long)key);
+        snprintf(path, sizeof path, CARD "/3ds-nx/vs_%016llx.glsl", (unsigned long long)key);
         if (FILE *f = fopen(path, "w")) {
             fputs(glsl.c_str(), f);
             fclose(f);
@@ -3601,7 +3987,7 @@ void check_vertices(const Gx2Draw &d, const DrawState &ds, VpShader &vp, u64 key
             at.stride, at.is_default ? " (default)" : "", in.v[0], in.v[1], in.v[2], in.v[3]);
     }
     char path[96];
-    snprintf(path, sizeof path, "sdmc:/3ds-nx/vs_%016llx.glsl", (unsigned long long)key);
+    snprintf(path, sizeof path, CARD "/3ds-nx/vs_%016llx.glsl", (unsigned long long)key);
     if (FILE *f = fopen(path, "w")) {
         fputs(vp.glsl.c_str(), f);
         fclose(f);
@@ -3619,8 +4005,8 @@ void gl_set_shader_wait(int method, int ms) {
 bool menu_is_open;
 void gl_menu_open(bool open) { menu_is_open = open; }
 void gl_set_scale(u32 handheld, u32 docked) {
-    want_handheld = std::clamp<u32>(handheld, 1, 5);
-    want_docked = std::clamp<u32>(docked, 1, 5);
+    want_handheld = std::clamp<u32>(handheld, 1, 9);
+    want_docked = std::clamp<u32>(docked, 1, 9);
 }
 u32 gl_res_scale() { return res_scale; }
 
@@ -4024,14 +4410,18 @@ bool gl_draw(const Gx2Draw &d) {
         memcpy(vk.slots, d.slot_src, sizeof vk.slots);
         vk.own = (vs_variant_key(d.prog, d.entry, g.vs.b, d.slot_src) ^ shader_left_tag(d.prog, d.entry));
     }
-    vk.key = vk.own;
+    // (more of the scene at the sides, pica.h's widen_of: a form of each program that has it, so that nobody else's shaders change)
+    static constexpr u64 k_wide_form = 0x776964657231363aull;
+    wide_form = widen_on.load(std::memory_order_relaxed);  // (read once: the menu changes it from another thread)
+    const u64 own = vk.own ^ (wide_form ? k_wide_form : 0);
+    vk.key = own;
     VpShader *vpp = const_cast<VpShader *>(&vp_shader(d, vk.key));
 #ifdef DKGL
     // A loop that counts further than it is written out: the program's longer form. A game whose models go round five times had them all
     // shaded by the CPU, 390000 triangles a second on its title screen: half of a Switch 2's thread, more than a Switch has (2026-12-20).
     for (u8 k : vpp->loop_ints)
         if (const s32 n = (s32)g.vs.i[k][0]; n >= UNROLL && n < UNROLL_MORE) {
-            vk.key = vk.own ^ 0x6c6f6f7073313600ull;
+            vk.key = own ^ 0x6c6f6f7073313600ull;
             vpp = const_cast<VpShader *>(&vp_shader(d, vk.key, UNROLL_MORE));
             break;
         }
@@ -4077,7 +4467,7 @@ bool gl_draw(const Gx2Draw &d) {
                 (unsigned)d.topology, !d.indexed ? "no indices" : d.index_u16 ? "16-bit indices" : "8-bit indices", d.count, d.first, d.num_attr);
     }
     for (u8 k : vp.loop_ints)  // (a loop that counts further than even the longer form is the CPU's)
-        if ((s32)g.vs.i[k][0] >= (vk.key == vk.own ? UNROLL : UNROLL_MORE)) {
+        if ((s32)g.vs.i[k][0] >= (vk.key == own ? UNROLL : UNROLL_MORE)) {
             static u32 told;
             if (told++ < 4) LOG("[gl] vertex program entry %u: a loop of %d rounds, the CPU shades its draws\n", d.entry, (int)g.vs.i[k][0] + 1);
             hw_fallbacks++;
@@ -4355,7 +4745,7 @@ bool gl_draw(const Gx2Draw &d) {
     // same as the last draw's)
     const bool left = shader_left_reads(d.prog, d.entry) != 0;
     if (left) memcpy(vu->left, shader_left, sizeof vu->left);
-    vu->draw[0] = ds.depth_scale, vu->draw[1] = ds.depth_offset, vu->draw[2] = vu->draw[3] = 0;
+    vu->draw[0] = ds.depth_scale, vu->draw[1] = ds.depth_offset, vu->draw[2] = 0, vu->draw[3] = widen_of(ds.vp_hw, ds.vp_hh, d.count);
     for (u32 n = 0; n < 4; n++)
         for (u32 k = 0; k < 4; k++) vu->ints[n][k] = (s32)g.vs.i[n][k];
     u32 bools = 0;
@@ -4646,9 +5036,9 @@ void reset_caches() {
         m->clear();
     }
     vps.clear();
-    fs_sources.clear();
+    fs_sources.clear(), fs_state_keys.clear(), fs_live_keys.clear(), fs_state_last = fs_draw_last = 0;
 #ifdef DKGL
-    lean_q.clear(), lean_wanted.clear(), depth_programs.clear();
+    depth_programs.clear(), dk_wait_hash[0].clear(), dk_wait_hash[1].clear();
 #endif
     vs_pending.clear();
     vs_pending_set.clear();
@@ -5229,7 +5619,10 @@ u64 depth_colour_passes;  // for the log
 // the presenting shaders' block (binding 2): uP and uS; its last number, the quarter turns of the screen being placed (present_vs_turn)
 GLint present_turn;
 std::atomic<int> fsr_mode{0};  // gl_set_fsr
-GLuint fsr_tex, fsr_fbo, fsr_sampler, prog_easu, prog_rcas, prog_fsr_light;
+GLuint fsr_tex, fsr_fbo, prog_easu, prog_rcas, prog_fsr_light;
+GLuint smooth_sampler;     // linear, held at the edges: the screens are read with it
+int fsr_tex_w, fsr_tex_h;  // (the window's size when it was made)
+int overlay_at[4] = {0, 0, 1280, 720};  // gl_overlay_bounds
 void present_uniforms(GLint a, GLint b, GLint c, GLint d, GLint scale, GLint pixel0 = 0, GLint line0 = 0) {
     const GLint v[8] = {a, b, c, d, scale, pixel0, line0, present_turn};
     const Upload u = stream(GL_UNIFORM_BUFFER, v, sizeof v, (u32)ubo_align, ubo);
@@ -6156,6 +6549,9 @@ void pace_step(u64 swap_dt) {
 // late but not how much room it has: a step up there is a try, after a longer wait.
 #ifdef DKGL
 extern "C" unsigned long long dkgl_gpu_time(void);  // (dkgl.cpp) ns the GPU has worked since the start, of the lists it is done with
+extern "C" unsigned long long dkgl_shown_time(void);  // (of them, drawing the screens on the display: between dkgl_mark(0) and (1))
+extern "C" unsigned long long dkgl_over_time(void);   // (and what is drawn after them: the menu)
+extern "C" void dkgl_mark(int end);
 extern "C" int dkgl_dyn_test;                       // (dkgl.txt: dyn_test) see dyn_step
 #endif
 std::atomic<u32> dyn_shown_q{0};  // for the menu's thread: what the scenes are drawn at now, in quarters; 0: at the resolution chosen
@@ -6269,13 +6665,63 @@ void dyn_step(u64 swap_dt) {
 // memory holds, for an LCD buffer no display image is for.
 // (any thread) the screens enlarged by FSR 1: 0 off, 1 on, 2 on and sharper
 void gl_set_fsr(int mode) { fsr_mode = mode; }
+// (any thread) a filter's text (port/filters), which the screens are drawn through in FSR's place; "" none. The program compiles it at the next
+// picture; gl_filter_refused: it couldn't
+static std::mutex filter_m;
+static std::string filter_wanted;
+static std::atomic<unsigned> filter_serial{0};
+static std::atomic<bool> filter_bad{false};
+void gl_set_filter(const std::string &text) {
+    std::lock_guard<std::mutex> lk(filter_m);
+    if (text != filter_wanted) filter_wanted = text, filter_bad = false, filter_serial++;
+}
+bool gl_filter_refused() { return filter_bad; }
+// (any thread) the lines of the picture sent to a television: 0 the television's own, or 720, 1080, 1440, 2160
+void gl_set_output(int lines) { output_lines = lines; }
+int gl_output_lines() { return win_h; }
+// (the GPU thread, before gl_present) what of the overlay isn't clear: x0, y0, x1, y1
+// (the GPU thread, before gl_present) what the layout has around the screens: 1280x720, copied again when its number is another; null: nothing.
+// front: over the screens, which are seen through its holes
+static const unsigned *picture_px;
+static unsigned picture_serial;
+static bool picture_front;
+void gl_set_picture(const unsigned *px, unsigned serial, bool front) { picture_px = px, picture_serial = serial, picture_front = front; }
+void gl_overlay_bounds(int x0, int y0, int x1, int y1) { overlay_at[0] = x0, overlay_at[1] = y0, overlay_at[2] = x1, overlay_at[3] = y1; }
 
+// While the menu is open, once a second: what the screens' drawing with their filter takes the GPU, and what all of it does, in us of each
+// 1/60 s (a game at 30 pictures a second has twice that for each). 0: not measured yet, or another renderer, which doesn't say its times
+std::atomic<u32> cost_shown_us{0}, cost_all_us{0};
+void gl_measured(u32 *shown_us, u32 *all_us) { *shown_us = cost_shown_us, *all_us = cost_all_us; }
+void cost_step() {
+#ifdef DKGL
+    static u64 began, game0, shown0;
+    static unsigned serial;
+    static bool on;
+    const u64 now = now_ns();
+    if (!menu_is_open || serial != filter_serial.load()) {
+        if (cost_all_us) cost_shown_us = cost_all_us = 0;
+        serial = filter_serial.load(), began = now + 400000000, on = false;  // (not the pictures that were under way)
+        return;
+    }
+    if (now < began || (on && now - began < 1000000000)) return;
+    const u64 game = dkgl_gpu_time() - dkgl_over_time(), shown = dkgl_shown_time(), wall = now - began;  // (without the menu, which isn't there in play)
+    if (on) cost_shown_us = (u32)((shown - shown0) * 16667 / wall), cost_all_us = (u32)((game - game0) * 16667 / wall);
+    began = now, game0 = game, shown0 = shown, on = true;
+#endif
+}
 void gl_present(const kernel::FramebufferInfo *fb, const int (*rects)[7], int nrects, const int *widths,
                 void (*cpu_pixels)(const kernel::FramebufferInfo &, int, u32 *), const int *cross, const u32 *overlay, u32 overlay_version) {
     state_valid = pipe_valid = false;
     if (!active || !ensure_gl()) return;
     if (const u32 w = target_scale(); w != res_scale) rescale(w);
-    trim_textures();
+    {
+        trace::Timer t(trace::STEP, trace::S_TRIM);
+        trim_textures();
+    }
+    {
+        trace::Timer t(trace::STEP, trace::S_SIZE);
+        output_step();
+    }
     const u64 present_t0 = now_ns();
     if (frame_log == 2) {
         // Not ended by the first image shown: one came with no draw before it (the screens are shown at VBlank too, and each screen is an
@@ -6301,6 +6747,11 @@ void gl_present(const kernel::FramebufferInfo *fb, const int (*rects)[7], int nr
             glBindTexture(GL_TEXTURE_2D, cpu_tex[i]);
             glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 400, 240);
         }
+        glGenSamplers(1, &smooth_sampler);
+        glSamplerParameteri(smooth_sampler, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glSamplerParameteri(smooth_sampler, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glSamplerParameteri(smooth_sampler, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glSamplerParameteri(smooth_sampler, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glDisable(GL_SCISSOR_TEST);
@@ -6310,11 +6761,62 @@ void gl_present(const kernel::FramebufferInfo *fb, const int (*rects)[7], int nr
     glDisable(GL_STENCIL_TEST);
     glDisable(GL_CULL_FACE);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glViewport(0, 0, 1280, 720);
+    glViewport(0, 0, win_w, win_h);
     glClearColor(0, 0, 0, 1);
-    glClear(GL_COLOR_BUFFER_BIT);
+    // Black where no screen goes, and only there: at a television's size the whole window cleared, to be drawn over nearly whole after,
+    // was memory written twice at every picture.
+    struct Area {
+        int x0, y0, x1, y1;  // (y down)
+    };
+    std::vector<Area> bare{{0, 0, win_w, win_h}}, next;
+    for (int i = 0; i < nrects; i++) {
+        const int s = rects[i][0] ? 1 : 0, *lr = rects[i] + 1;
+        if (!fb[s].valid || !fb[s].addr_left || lr[4] < 100) continue;
+        const Area r{std::max(win_x(lr[0]), 0), std::max(win_y(lr[1]), 0), std::min(win_x(lr[0] + lr[2]), win_w), std::min(win_y(lr[1] + lr[3]), win_h)};
+        if (r.x0 >= r.x1 || r.y0 >= r.y1) continue;
+        next.clear();
+        for (const Area &a : bare) {  // what is left of it round the screen: above, below, and at its sides
+            const int y0 = std::clamp(r.y0, a.y0, a.y1), y1 = std::clamp(r.y1, a.y0, a.y1);
+            const Area parts[4] = {{a.x0, a.y0, a.x1, y0}, {a.x0, y1, a.x1, a.y1}, {a.x0, y0, std::min(r.x0, a.x1), y1}, {std::max(r.x1, a.x0), y0, a.x1, y1}};
+            for (const Area &p : parts)
+                if (p.x0 < p.x1 && p.y0 < p.y1) next.push_back(p);
+        }
+        bare.swap(next);
+    }
+    glEnable(GL_SCISSOR_TEST);
+    for (const Area &a : bare) glScissor(a.x0, win_h - a.y1, a.x1 - a.x0, a.y1 - a.y0), glClear(GL_COLOR_BUFFER_BIT);
+    glDisable(GL_SCISSOR_TEST);
     glBindVertexArray(present_vao);
     glActiveTexture(GL_TEXTURE0);
+    // a 1280x720 picture over what is drawn, by its opacity: the layout's, the menu
+    static GLuint ov_prog;
+    if (!ov_prog && (overlay || picture_px)) ov_prog = link(present_vs, shader_text::overlay_fs);
+    auto whole_picture = [&](GLuint &tex, u32 &seen, const u32 *px, u32 version, const int (&at)[4]) {
+        glActiveTexture(GL_TEXTURE0);
+        if (!tex) {
+            glGenTextures(1, &tex);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 1280, 720);
+        }
+        glBindTexture(GL_TEXTURE_2D, tex);
+        if (seen != version) glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1280, 720, GL_RGBA, GL_UNSIGNED_BYTE, px), seen = version;
+        glBindSampler(0, 0);
+        glViewport(0, 0, win_w, win_h);
+        glEnable(GL_SCISSOR_TEST);
+        window_scissor(at[0], at[1], at[2] - at[0], at[3] - at[1]);
+        glEnable(GL_BLEND);
+        glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+        glBlendEquation(GL_FUNC_ADD);
+        glUseProgram(ov_prog);
+        glBindVertexArray(present_vao);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glDisable(GL_BLEND);
+        glDisable(GL_SCISSOR_TEST);
+    };
+    static GLuint back_tex;
+    static u32 back_seen = ~0u;
+    static const int k_whole[4] = {0, 0, 1280, 720};
+    if (picture_px && !picture_front) whole_picture(back_tex, back_seen, picture_px, picture_serial, k_whole);
     // one screen's picture bound as the texture, and where its pixels are in it: present_uniforms' numbers (scale 0: one the CPU made)
     struct Picture {
         GLint out_w, out_h, flip, width, scale, pixel0, line0;
@@ -6351,31 +6853,89 @@ void gl_present(const kernel::FramebufferInfo *fb, const int (*rects)[7], int nr
     // one screen into the viewport that is set
     auto draw_screen = [&](int s) {
         const Picture p = bind_screen(s);
+        glBindSampler(0, smooth_sampler);
         glUseProgram(p.scale ? prog_gpu : prog_cpu);
         if (p.scale) present_uniforms(p.out_w, p.out_h, p.flip, p.width, p.scale, p.pixel0, p.line0);
         else present_uniforms(p.out_w, p.out_h, 0, 0, 1);
         glDrawArrays(GL_TRIANGLES, 0, 3);
+        glBindSampler(0, 0);
     };
     // FSR 1 (the option; shader_text.h): the screen enlarged to w x h. Full (1, 2): upright, into a picture of our own, left bound as the
     // texture for the sharpening that places it. Light (3): one pass, which places it too. False where the screen isn't enlarged (the
     // game is drawn at the window's size or over it).
-    const int fsr = fsr_mode.load(std::memory_order_relaxed);
+    // A filter: the screen upright, as large as the GPU drew it (whole) and at the 3DS's own size (small, and the picture before's), and
+    // the filter's program places it. Each screen's once a picture, however often the layout has it
+    static struct {
+        GLuint fbo, prog, whole[2], small[2][2];
+        int w[2], h[2];
+        bool flip[2];
+        unsigned serial, tries, pictures;
+        u64 again;
+    } ft;
+    if (const unsigned now = filter_serial.load(); now != ft.serial || (!ft.prog && ft.again && now_ns() > ft.again)) {
+        if (now != ft.serial) ft.tries = 0;
+        ft.serial = now, ft.again = 0;
+        if (ft.prog) glDeleteProgram(ft.prog), ft.prog = 0;
+        std::string text;
+        {
+            std::lock_guard<std::mutex> lk(filter_m);
+            text = filter_wanted;
+        }
+        if (!text.empty()) {
+            const u64 t0 = now_ns();
+            ft.prog = link(shader_text::present_vs_turn, shader_text::filter_fs(text).c_str());
+            GLint ok = 0;
+            glGetProgramiv(ft.prog, GL_LINK_STATUS, &ok);
+            if (ok) LOG("[filter] ready in %u ms\n", (unsigned)((now_ns() - t0) / 1000000));
+            else {
+                glDeleteProgram(ft.prog), ft.prog = 0;
+#ifdef DKGL  // (one of the player's own: the console's compile thread has it now, and it is asked for again)
+                if (ft.tries++ < 40) ft.again = now_ns() + 500000000ull;
+                else
+#endif
+                    filter_bad = true, LOG("[filter] it isn't one that compiles\n");
+            }
+        }
+    }
+    bool filter_done[2] = {};
+    auto filter_inputs = [&](int s) -> bool {
+        const int w = widths[s];
+        const int k = std::clamp((int)bind_screen(s).scale, 1, std::max(1, (win_h + 239) / 240));
+        if (!ft.fbo) glGenFramebuffers(1, &ft.fbo);
+        const auto into = [&](GLuint tex, int tw, int th) {
+            glBindFramebuffer(GL_FRAMEBUFFER, ft.fbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+            glViewport(0, 0, tw, th);
+        };
+        if (!ft.whole[s] || ft.w[s] != w * k || ft.h[s] != 240 * k) {
+            if (ft.whole[s]) glDeleteTextures(1, &ft.whole[s]), glDeleteTextures(2, ft.small[s]);
+            ft.w[s] = w * k, ft.h[s] = 240 * k;
+            glGenTextures(1, &ft.whole[s]), glGenTextures(2, ft.small[s]);
+            for (int i = 0; i < 3; i++) {
+                glBindTexture(GL_TEXTURE_2D, i ? ft.small[s][i - 1] : ft.whole[s]);
+                glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, i ? w : w * k, i ? 240 : 240 * k);
+            }
+            for (int i = 0; i < 2; i++) into(ft.small[s][i], w, 240), draw_screen(s);
+        }
+        into(ft.whole[s], ft.w[s], ft.h[s]), draw_screen(s);
+        ft.flip[s] ^= 1;
+        into(ft.small[s][ft.flip[s]], w, 240), draw_screen(s);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        return filter_done[s] = true;
+    };
+    ft.pictures++;
+    const int fsr = ft.prog ? 0 : fsr_mode.load(std::memory_order_relaxed);  // (a filter has its place)
     auto fsr_source = [&](int s, int w, int h, FsrBlock &v) -> bool {  // the screen bound, and where it is in its image
         const Picture p = bind_screen(s);
         const int scale = std::max(p.scale, 1);
-        if (w > 1280 || h > 720 || (w <= widths[s] * scale && h <= 240 * scale)) return false;
-        if (!fsr_sampler) {
+        if (w > win_w || h > win_h || (w <= widths[s] * scale && h <= 240 * scale)) return false;
+        if (!prog_easu) {
             prog_easu = link(present_vs, shader_text::fsr_easu_fs);
             prog_rcas = link(shader_text::present_vs_turn, shader_text::fsr_rcas_fs);
             prog_fsr_light = link(shader_text::present_vs_turn, shader_text::fsr_light_fs);
-            glGenSamplers(1, &fsr_sampler);
-            glSamplerParameteri(fsr_sampler, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            glSamplerParameteri(fsr_sampler, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glSamplerParameteri(fsr_sampler, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glSamplerParameteri(fsr_sampler, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             LOG("[gl] FSR 1: screens enlarged with it from now on (mode %d)\n", fsr);
         }
-        glBindSampler(0, fsr_sampler);
+        glBindSampler(0, smooth_sampler);
         if (p.scale) {  // the 3DS's image, on its side: the screen's width goes along its rows, the height down its pixels
             const float S = (float)p.scale, W = (float)p.width * S;
             v.at[0] = (float)(p.pixel0 + 240) * S, v.at[1] = (float)(p.flip ? p.line0 : p.out_h - p.line0) * S;
@@ -6389,10 +6949,12 @@ void gl_present(const kernel::FramebufferInfo *fb, const int (*rects)[7], int nr
     };
     auto fsr_enlarge = [&](int s, int w, int h) -> bool {
         FsrBlock v;
+        if (fsr_tex && (fsr_tex_w != win_w || fsr_tex_h != win_h)) glDeleteFramebuffers(1, &fsr_fbo), glDeleteTextures(1, &fsr_tex), fsr_tex = 0;
         if (!fsr_tex) {
+            fsr_tex_w = win_w, fsr_tex_h = win_h;
             glGenTextures(1, &fsr_tex);
             glBindTexture(GL_TEXTURE_2D, fsr_tex);
-            glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 1280, 720);
+            glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, win_w, win_h);
             glGenFramebuffers(1, &fsr_fbo);
             glBindFramebuffer(GL_FRAMEBUFFER, fsr_fbo);
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, fsr_tex, 0);
@@ -6440,14 +7002,19 @@ void gl_present(const kernel::FramebufferInfo *fb, const int (*rects)[7], int nr
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         check_gl("a shared screen");
     }
+#ifdef DKGL
+    if (menu_is_open) dkgl_mark(0);
+#endif
     for (int i = 0; i < nrects; i++) {
-        const int s = rects[i][0] ? 1 : 0, *r = rects[i] + 1;
+        const int s = rects[i][0] ? 1 : 0, *lr = rects[i] + 1;
+        const int r[5] = {win_x(lr[0]), win_y(lr[1]), win_x(lr[0] + lr[2]) - win_x(lr[0]), win_y(lr[1] + lr[3]) - win_y(lr[1]), lr[4]};
         if (r[2] <= 0 || !fb[s].valid || !fb[s].addr_left) continue;
         const bool sideways = rects[i][6] & 1;
         const int up_w = sideways ? r[3] : r[2], up_h = sideways ? r[2] : r[3];  // (its size before its turn)
         FsrBlock light;
+        if (ft.prog && !filter_done[s]) filter_inputs(s);
         const bool enlarged = fsr && (fsr == 3 ? fsr_source(s, up_w, up_h, light) : fsr_enlarge(s, up_w, up_h));
-        glViewport(r[0], 720 - r[1] - r[3], r[2], r[3]);
+        glViewport(r[0], win_h - r[1] - r[3], r[2], r[3]);
         // (a screen less than opaque, from a layout of the user's: mixed with the screens drawn before it, by a constant)
         const bool mixed = r[4] < 100;
         if (mixed) {
@@ -6457,7 +7024,16 @@ void gl_present(const kernel::FramebufferInfo *fb, const int (*rects)[7], int nr
             glBlendEquation(GL_FUNC_ADD);
         }
         present_turn = rects[i][6] & 3;
-        if (enlarged) {
+        if (ft.prog) {
+            const GLuint in[3] = {ft.whole[s], ft.small[s][ft.flip[s]], ft.small[s][!ft.flip[s]]};
+            for (int k = 2; k >= 0; k--) glActiveTexture(GL_TEXTURE0 + k), glBindTexture(GL_TEXTURE_2D, in[k]), glBindSampler(k, smooth_sampler);
+            light.at[0] = (float)widths[s], light.at[1] = 240, light.at[2] = (float)up_w / (float)widths[s], light.at[3] = (float)up_h / 240;
+            light.q[3] = present_turn, light.r[0] = (float)(ft.h[s] / 240), light.r[1] = (float)ft.pictures;
+            glUseProgram(ft.prog);
+            fsr_uniforms(light);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            for (int k = 0; k < 3; k++) glBindSampler(k, 0);
+        } else if (enlarged) {
             if (fsr == 3) {
                 light.q[3] = present_turn, light.r[2] = 1.25f;
                 glUseProgram(prog_fsr_light);
@@ -6475,52 +7051,37 @@ void gl_present(const kernel::FramebufferInfo *fb, const int (*rects)[7], int nr
         present_turn = 0;
         if (mixed) glDisable(GL_BLEND);
     }
-    if (cross) {  // the pointer: two small red bars, in window pixels
+#ifdef DKGL
+    if (menu_is_open) dkgl_mark(1);
+#endif
+    if (picture_px && picture_front) whole_picture(back_tex, back_seen, picture_px, picture_serial, k_whole);
+    if (cross) {  // the pointer: two small red bars
         glEnable(GL_SCISSOR_TEST);
         glClearColor(1.0f, 0.16f, 0.16f, 1);
-        glScissor(cross[0] - 6, 720 - cross[1] - 1, 13, 3);
+        window_scissor(cross[0] - 6, cross[1] - 2, 13, 3);
         glClear(GL_COLOR_BUFFER_BIT);
-        glScissor(cross[0] - 1, 720 - cross[1] - 6, 3, 13);
+        window_scissor(cross[0] - 1, cross[1] - 7, 3, 13);
         glClear(GL_COLOR_BUFFER_BIT);
         glDisable(GL_SCISSOR_TEST);
     }
     if (overlay) {  // the frontend's menu and frame rate, over everything: a 1280x720 picture, alpha blended
-        static GLuint ov_tex, ov_prog;
-        static GLint ov_loc;
+        static GLuint ov_tex;
         static u32 ov_uploaded = ~0u;
-        if (!ov_tex) {
-            glGenTextures(1, &ov_tex);
-            glBindTexture(GL_TEXTURE_2D, ov_tex);
-            glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 1280, 720);
-            static const char *fs = shader_text::overlay_fs;
-            ov_prog = link(present_vs, fs);
-            ov_loc = 0;
-        }
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, ov_tex);
-        if (ov_uploaded != overlay_version) {
-            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1280, 720, GL_RGBA, GL_UNSIGNED_BYTE, overlay);
-            ov_uploaded = overlay_version;
-        }
-        glBindSampler(0, 0);
-        glViewport(0, 0, 1280, 720);
-        glEnable(GL_BLEND);
-        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
-        glBlendEquation(GL_FUNC_ADD);
-        glUseProgram(ov_prog);
-        glBindVertexArray(present_vao);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
-        glDisable(GL_BLEND);
-        (void)ov_loc;
+        whole_picture(ov_tex, ov_uploaded, overlay, overlay_version, overlay_at);  // (only where it has something: the frame rate is a corner)
     }
     f60_show = -1;
     if (!f60_want.load(std::memory_order_relaxed) && f60_last >= 0) f60_drop_twins();  // (turned off: its memory back)
     const u64 swap_t0 = now_ns();
-    eglSwapBuffers(egl_display, egl_surface);
+    if (trace::on.load(std::memory_order_relaxed)) trace::add(trace::STEP, trace::S_DRAW, 0, trace::now() - (swap_t0 - present_t0), trace::now());
+    {
+        trace::Timer swap(trace::SWAP);
+        eglSwapBuffers(egl_display, egl_surface);
+    }
     const u64 swap_dt = now_ns() - swap_t0;
     swap_ns += swap_dt;
     pace_step(swap_dt);
     dyn_step(swap_dt);
+    cost_step();
     // a state the uber shader stands in for gets its own, one a frame: the uber shader is far slower to draw with on this GPU (log,
     // 2026-11-21: 25% of the draws with it, 5 to 8 fps in a town and the title screen; 30 once the 40 waiting were compiled)
     {  // shader_wait: the method chosen in the menu since the last frame (the compile thread, if this is the first), and method 4's wait
@@ -6534,9 +7095,6 @@ void gl_present(const kernel::FramebufferInfo *fb, const int (*rects)[7], int nr
         wait_budget_ns = wm == 4 ? (u64)wait_ms.load() * 1000000 : 0;
     }
     if (!compile_pending()) preload_step();  // (one shader a frame at most, the game's own first)
-#ifdef DKGL
-    if (preload.empty() && fs_pending.empty() && vs_pending.empty()) lean_step();
-#endif
     if (reset_wanted.exchange(false)) reset_caches();
     if (const int c = clamp_wanted.exchange(-1); c >= 0) {
 #ifndef GL_DEPTH_CLAMP
@@ -6548,6 +7106,7 @@ void gl_present(const kernel::FramebufferInfo *fb, const int (*rects)[7], int nr
     }
     present_ns += now_ns() - present_t0;
     report_stats();
+    if (trace::on.load(std::memory_order_relaxed)) trace::add(trace::STEP, trace::S_AFTER, 0, trace::now() - (now_ns() - swap_t0 - swap_dt), trace::now());
     static u64 last_log;
     if (g_frame >= last_log + 600) {
         last_log = g_frame;

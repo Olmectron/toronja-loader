@@ -35,17 +35,22 @@ TOOLS = f'{DKP}/tools/bin/'
 ARCH = ['-march=armv8-a+crc+crypto', '-mtune=cortex-a57', '-mtp=soft', '-fPIE']
 TARGET = 'switch'
 INC = ['-isystem', f'{LIBNX}/include']
-GPU_OBJS = []  # (the Switch 2: drako3d's objects, in place of libnx's -ldeko3d)
-LINK_LIBS = [f'-L{LIBNX}/lib', '-ldeko3d']
+# port/ds's own sources again, as a second DS at the console (port/ds/core.h)
+SECOND = ['-Dds=ds2', '-DDS_SEAT=1', '-Djit_interp_arm=jit_interp_arm2', '-Djit_interp_thumb=jit_interp_thumb2']
+GPU_OBJS = []  # (third_party's deko3d, or drako3d on the Switch 2: set_target)
+LINK_LIBS = [f'-L{LIBNX}/lib']
 
 
 def set_target(target, work, jobs):
-    """the Switch 2: libounce and its compiler flags from build_switch.py, drako3d (third_party/drako3d: deko3d's API for its GPU)
-    compiled here, and the presenter's shaders by uam2"""
+    """the GPU's library compiled here: third_party/deko3d (devkitPro's has defects its README lists). The Switch 2: libounce and its
+    compiler flags from build_switch.py, drako3d (third_party/drako3d: deko3d's API for its GPU), and the presenter's shaders by uam2"""
     global TARGET, ARCH, LIBNX, INC, GPU_OBJS, LINK_LIBS
-    if target != 'switch2':
-        return
     import build_switch as b
+    if target != 'switch2':
+        items = b.deko3d_items(f'{work}/deko3d')
+        b.compile_all(items, jobs, 'deko3d')
+        GPU_OBJS = [o for _, o, _ in items]
+        return
     b.set_target('switch2')
     TARGET, ARCH, LIBNX = 'switch2', b.ARCH, b.LIBNX
     INC = ['-D__SWITCH2__', '-DDS_DRAKO', f'-I{ROOT}/third_party/drako3d/compat', f'-I{ROOT}/third_party/drako3d/include', '-isystem',
@@ -121,29 +126,45 @@ def shaders(work):
     """the presenter's shaders (port/ds/switch/shaders/*.glsl: _vsh vertex, _fsh fragment), compiled by deko3d's uam into a C file of
     their .dksh bytes, ds_<name> and ds_<name>_size; compiled again only when one changed"""
     sdir = f'{SRC}/switch/shaders'
-    names = sorted(f for f in os.listdir(sdir) if f.endswith('.glsl'))
-    key = hashlib.sha1(b''.join(open(f'{sdir}/{f}', 'rb').read() + f.encode() for f in names) + TARGET.encode()).hexdigest()
-    out = f'{work}/ds_shaders.c'
+    paths = [f'{sdir}/{f}' for f in sorted(os.listdir(sdir)) if f.endswith('.glsl')]
+    # the picture filters (port/filters), between what filter_text.h has for before and after them, as present_dk.cpp joins them
+    import filter_texts
+    parts = dict(re.findall(r'char (\w+)\[\] = R"GLSL\((.*?)\)GLSL"', open(f'{SRC}/switch/filter_text.h', encoding='utf-8').read(), re.S))
     os.makedirs(f'{work}/dksh', exist_ok=True)
+    hashes = {}
+    for f in filter_texts.files():
+        text = open(f, encoding='utf-8').read()
+        text = parts['ds_filter_head'] + text + parts['ds_filter_tail_3d' if re.search(r'(?m)^// 3d: as it is\s*$', text) else 'ds_filter_tail']
+        name = 'filter_%d_fsh' % len(hashes)
+        h = 0xcbf29ce484222325
+        for b in text.encode():
+            h = (h ^ b) * 0x100000001b3 & (1 << 64) - 1
+        hashes[name] = h
+        paths.append(f'{work}/dksh/{name}.glsl')
+        open(paths[-1], 'w', encoding='utf-8', newline='\n').write(text)
+    key = hashlib.sha1(b''.join(open(f, 'rb').read() + os.path.basename(f).encode() for f in paths) + TARGET.encode()).hexdigest()
+    out = f'{work}/ds_shaders.c'
     if os.path.exists(out) and os.path.exists(out + '.key') and open(out + '.key').read() == key:
         return out
     lines = ['// the presenter shaders, compiled by uam (tools/switch/build_ds.py)', 'typedef unsigned char u8;', 'typedef unsigned int u32;']
-    for f in names:
-        base = f[:-5]
+    for f in paths:
+        base = os.path.basename(f)[:-5]
         dksh = f'{work}/dksh/{base}.dksh'
         stage = 'vert' if base.endswith('_vsh') else 'frag'
         if TARGET == 'switch2':  # (uam2, in WSL on Windows: tools/switch/dk_shaders.py)
             import dk_shaders
             dk_shaders.TARGET = 'switch2'
-            cmd = dk_shaders.uam2_command() + ['-s', stage, '-o', dk_shaders.host_path(dksh), dk_shaders.host_path(f'{sdir}/{f}')]
+            cmd = dk_shaders.uam2_command() + ['-s', stage, '-o', dk_shaders.host_path(dksh), dk_shaders.host_path(f)]
         else:
-            cmd = [TOOLS + 'uam' + EXE, '-s', stage, '-o', dksh, f'{sdir}/{f}']
+            cmd = [TOOLS + 'uam' + EXE, '-s', stage, '-o', dksh, f]
         r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
         if r.returncode:
             sys.exit(f'{f}: uam failed:\n{r.stdout}')
         data = open(dksh, 'rb').read()
         lines.append('__attribute__((aligned(256))) const u8 ds_%s[] = {%s};' % (base, ','.join(str(b) for b in data)))
         lines.append('const u32 ds_%s_size = %d;' % (base, len(data)))
+    lines.append('const struct { unsigned long long hash; const u8 *data; u32 size; } ds_filters[] = {%s {0, 0, 0}};' % ''.join(
+        '{0x%016xull, ds_%s, sizeof ds_%s}, ' % (h, n, n) for n, h in hashes.items()))
     open(out, 'w', newline='\n').write('\n'.join(lines) + '\n')
     open(out + '.key', 'w').write(key)
     return out
@@ -152,8 +173,12 @@ def shaders(work):
 def compile_all(work, name, jobs, extra=(), gen=None):
     """the runtime's C++ (and, with gen, the game's ARM9 as C from recomp_ds.py: its files, and the runtime built for it), the
     frontend, its deko3d presenter and its shaders"""
-    srcs = [f'{SRC}/{f}' for f in sorted(os.listdir(SRC)) if f.endswith('.cpp')] + [f'{SRC}/switch/main.cpp', f'{SRC}/switch/present_dk.cpp', f'{SRC}/switch/audio.cpp', f'{SRC}/switch/overlay.cpp',
+    srcs = [f'{SRC}/{f}' for f in sorted(os.listdir(SRC)) if f.endswith('.cpp')] + [f'{SRC}/switch/main.cpp', f'{SRC}/switch/present_dk.cpp', f'{SRC}/switch/audio.cpp', f'{SRC}/switch/overlay.cpp', f'{SRC}/../switch/picture.cpp',
                                                                                       shaders(work)]
+    import filter_texts
+    filter_texts.write(work)
+    extra = list(extra) + ['-I', work]
+    second = extra + ['-DDS_JIT'] + SECOND  # (never recompiled: it has the translator)
     if gen:
         srcs += [f'{gen}/{f}' for f in sorted(os.listdir(gen)) if f.endswith('.c')]
         extra = list(extra) + ['-DDS_RECOMP', '-I', gen] + (['-DDS_RECOMP7'] if os.path.exists(f'{gen}/cpu7.h') else [])
@@ -162,13 +187,13 @@ def compile_all(work, name, jobs, extra=(), gen=None):
     objs = []
     procs = []
     os.makedirs(f'{work}/obj', exist_ok=True)
-    for s in srcs:
+    for s, more, tail in [(s, extra, '') for s in srcs] + [(s, second, '_2') for s in srcs if os.path.dirname(s) == SRC]:
         is_c = s.endswith('.c')
-        obj = f'{work}/obj/' + os.path.basename(s).rsplit('.', 1)[0] + ('.c.o' if is_c else '.o')
+        obj = f'{work}/obj/' + os.path.basename(s).rsplit('.', 1)[0] + tail + ('.c.o' if is_c else '.o')
         defs = [f'-DDS_GAME_NAME="{name}"'] if s.endswith('switch/main.cpp') else []
         lang = ['-std=gnu11'] if is_c else ['-std=gnu++17']
         cmd = [A64 + ('gcc' if is_c else 'g++') + EXE] + ARCH + ['-D__SWITCH__'] + INC + lang + [
-            '-O2', '-g0', '-w', '-ffunction-sections', '-fno-strict-aliasing'] + list(extra) + defs + ['-c', s, '-o', obj]
+            '-O2', '-g0', '-w', '-ffunction-sections', '-fno-strict-aliasing'] + more + defs + ['-c', s, '-o', obj]
         key = hashlib.sha1(('\0'.join(cmd) + open(s, 'rb').read().hex() + heads_hex).encode()).hexdigest()
         objs.append(obj)
         if os.path.exists(obj) and os.path.exists(obj + '.key') and open(obj + '.key').read() == key:

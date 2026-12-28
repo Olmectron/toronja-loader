@@ -121,6 +121,13 @@ struct Thread : WaitObject {
     s32 core = 0;        // the core it was made for: 0 the game's own, 1 the second one (-2, the process's own, is 0 here)
     bool woken = false;  // made ready by what it waited for, not by giving way (beside, kernel.cpp)
     u64 beside_since = 0;  // runs beside a thread of the other core since then (real ns), 0 not
+    // of one made for the second core (turn_over, kernel.cpp), in the guest clock's ns
+    u64 got = 0;            // when it was given the CPU last
+    u64 given = 0;          // the same, in the trace's time (trace.h)
+    u64 since = 0, waited = 0, waits_since = 0;  // how long it has waited for something since then; since when it does now, 0 not
+    u64 rest_until = 0;     // one that never waits, or works long without: the first core's threads go before it until then
+    u64 burst = 0;          // (the second core's) how long it has had the CPU since it last waited, but for this time
+    bool restless = false;
     // waiting
     std::vector<std::shared_ptr<WaitObject>> wait_objs;
     bool wait_all = false;

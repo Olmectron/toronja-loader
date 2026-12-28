@@ -25,7 +25,8 @@ instead, and the game's log says why.
 
 A game chosen in Toronja Loader's own list goes back to that list the same way (Switch 2, drako3d), **not tried on a console yet**.
 
-`/3ds-nx/direct-return.txt` with `0` in it always goes to HOME; with `1`, a Switch 1 goes straight back too, which **nobody has tried yet**.
+`/3ds-nx/direct-return.txt` with `0` in it always goes to HOME. With `1` a Switch 1 goes straight back too, but **leave it off there**: in a test, the console
+stopped answering at the second game and had to be turned off with its button held.
 
 ## The options
 

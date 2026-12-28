@@ -23,42 +23,6 @@ std::string failed(const char *what, Result r) {
     return b;
 }
 
-// The game's 48x48 icon (tiles of 8x8, RGB565 in Morton order), five times as large on the colour of its corner
-Bytes picture(const Bytes &smdh) {
-    Bytes px(256 * 256 * 4, 0x30), jpg;
-    if (smdh.size() >= 0x24C0 + 48 * 48 * 2) {
-        const auto at = [&](int x, int y, u8 *to) {
-            u32 k = 0;
-            for (int b = 0; b < 3; b++) k |= (x >> b & 1) << 2 * b | (y >> b & 1) << (2 * b + 1);
-            const u8 *p = &smdh[0x24C0 + 2 * (((y / 8) * 6 + x / 8) * 64 + k)];
-            const u32 v = p[0] | p[1] << 8;
-            to[0] = (u8)((v >> 11) * 255 / 31), to[1] = (u8)((v >> 5 & 63) * 255 / 63), to[2] = (u8)((v & 31) * 255 / 31), to[3] = 255;
-        };
-        for (int y = 0; y < 256; y++)
-            for (int x = 0; x < 256; x++) {
-                const bool in = x >= 8 && x < 248 && y >= 8 && y < 248;
-                at(in ? (x - 8) / 5 : 0, in ? (y - 8) / 5 : 0, &px[4 * (256 * y + x)]);
-            }
-    }
-    jpeg_enc::encode(px.data(), 256, 256, false, 92, jpg);
-    return jpg;
-}
-
-std::string author(const Bytes &d) {  // the SMDH's, in English or Japanese
-    for (int lang : {1, 0}) {
-        std::string s;
-        for (size_t o = 8 + lang * 0x200 + 0x180, end = o + 0x80; o < end && o + 2 <= d.size(); o += 2) {
-            const u16 c = d[o] | d[o + 1] << 8;
-            if (!c) break;
-            u8 b[4];
-            const ssize_t n = utf16_to_utf8(b, &c, 1);
-            if (n > 0) s.append((const char *)b, n);
-        }
-        if (!s.empty()) return s;
-    }
-    return "3ds-nx";
-}
-
 struct Ncm {
     NcmContentStorage store = {};
     NcmContentMetaDatabase db = {};
@@ -102,7 +66,21 @@ bool write(NcmContentStorage &store, const Nca &c, std::string &why) {
     return true;
 }
 
-// IApplicationManagerInterface's PushApplicationRecord (libnx doesn't have it): the title shows in the HOME menu
+// IApplicationManagerInterface, for two commands of it libnx doesn't have
+struct Titles {
+    Service s = {};
+    const bool own = hosversionAtLeast(3, 0, 0);
+    Result opened = 0;
+    Titles() {
+        if (own) opened = nsGetApplicationManagerInterface(&s);
+        else s = *nsGetServiceSession_ApplicationManagerInterface();
+    }
+    ~Titles() {
+        if (own && R_SUCCEEDED(opened)) serviceClose(&s);
+    }
+};
+
+// PushApplicationRecord: the title shows in the HOME menu
 Result show(u64 id, const NcmContentMetaKey &key) {
     const struct {
         NcmContentMetaKey key;
@@ -113,14 +91,16 @@ Result show(u64 id, const NcmContentMetaKey &key) {
         u8 event, pad[7];
         u64 id;
     } in = {3, {}, id};  // (3: installed)
-    const bool getter = hosversionAtLeast(3, 0, 0);
-    Service s;
-    if (getter) {
-        if (const Result r = nsGetApplicationManagerInterface(&s); R_FAILED(r)) return r;
-    } else s = *nsGetServiceSession_ApplicationManagerInterface();
-    const Result r = serviceDispatchIn(&s, 16, in, .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_In}, .buffers = {{&record, sizeof record}});
-    if (getter) serviceClose(&s);
-    return r;
+    Titles t;
+    if (R_FAILED(t.opened)) return t.opened;
+    return serviceDispatchIn(&t.s, 16, in, .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_In}, .buffers = {{&record, sizeof record}});
+}
+
+// InvalidateApplicationControlCache. The console keeps an icon's name, its picture and what it asks for apart from its files, and would go on
+// using them for one that is put again: with another name it still had the old one
+Result forget(u64 id) {
+    Titles t;
+    return R_FAILED(t.opened) ? t.opened : serviceDispatchIn(&t.s, 404, id);
 }
 
 u64 own_id() {
@@ -131,41 +111,50 @@ u64 own_id() {
 
 }  // namespace
 
-bool from_icon() {
-    const u64 id = own_id();
-    return id >> 40 == 0x01FF3D && (id & 0xFFFF) == 0xE000;
+bool from_icon() { return is_home_id(own_id()); }
+
+std::string author(const Bytes &d) {  // the SMDH's, in English or Japanese
+    for (int lang : {1, 0}) {
+        u16 in[0x41] = {};  // (it reads until a zero)
+        u8 out[0x40 * 3 + 1] = {};
+        for (size_t i = 0, o = 8 + lang * 0x200 + 0x180; i < 0x40 && o + 2 <= d.size(); i++, o += 2) in[i] = d[o] | d[o + 1] << 8;
+        if (utf16_to_utf8(out, in, sizeof out - 1) > 0) return (const char *)out;
+    }
+    return "Toronja Loader";
 }
 
-bool installed(u64 game) {
+bool installed(u64 id) {
     Ncm n;
     std::string why;
-    const NcmContentMetaKey key = {home_id(game), 0, NcmContentMetaType_Application, NcmContentInstallType_Full, {}};
+    const NcmContentMetaKey key = {id, 0, NcmContentMetaType_Application, NcmContentInstallType_Full, {}};
     bool there = false;
     return n.open(why) && R_SUCCEEDED(ncmContentMetaDatabaseHas(&n.db, &there, &key)) && there;
 }
 
-bool remove(u64 game, std::string &why) {
-    if (own_id() == home_id(game)) return why = "this is the icon in use: open Toronja Loader from the Homebrew menu to take it away", false;
+bool remove(u64 id, std::string &why) {
+    if (own_id() == id) return why = "this is the icon in use: open Toronja Loader from the Homebrew menu to take it away", false;
     Result r = nsInitialize();
     if (R_FAILED(r)) return why = failed("the console's list of titles didn't open", r), false;
-    r = nsDeleteApplicationCompletely(home_id(game));
+    r = nsDeleteApplicationCompletely(id);
+    forget(id);
     nsExit();
-    LOG("[home] %016llx deleted: %x\n", (unsigned long long)home_id(game), r);
+    LOG("[home] %016llx deleted: %x\n", (unsigned long long)id, r);
     return R_SUCCEEDED(r) || (why = failed("the console didn't delete it", r), false);
 }
 
-bool install(const Game &game, std::string &why) {
+bool install(const Shortcut &s, const std::vector<unsigned> &picture, std::string &why) {
     HomeKeys keys;
     if (!keys.load(k_keys)) return why = std::string("the console's own keys aren't in ") + (k_keys + 5) + ": Lockpick_RCM makes that file", false;
     Icon icon;
-    icon.id = home_id(game.id), icon.name = game.name, icon.author = author(game.icon), icon.picture = picture(game.icon);
+    icon.id = s.id, icon.wireless = home_wireless(s.id), icon.name = s.name, icon.author = s.author;
+    jpeg_enc::encode((const u8 *)picture.data(), 256, 256, false, 92, icon.picture);
     icon.nro = g_argv && g_argv[0] ? g_argv[0] : "";
-    if (icon.nro.rfind("sdmc:/", 0)) return why = "Toronja Loader isn't running from the card", false;
-    icon.args = "\"" + icon.nro + "\" --game=" + hex16(game.id);
+    if (icon.nro.rfind(CARD "/", 0)) return why = "Toronja Loader isn't running from the card", false;
+    icon.args = "\"" + icon.nro + "\" --game \"" + s.game + "\"";
     Package p;
     if (!make_package(icon, keys, p, why)) return false;
 
-    if (installed(game.id) && !remove(game.id, why)) return false;
+    if (installed(s.id) && !remove(s.id, why)) return false;
     const bool ok = [&] {
         Ncm n;
         if (!n.open(why)) return false;
@@ -185,16 +174,16 @@ bool install(const Game &game, std::string &why) {
         if (R_SUCCEEDED(r)) r = ncmContentMetaDatabaseCommit(&n.db);
         if (R_FAILED(r)) return why = failed("the console didn't take it", r), false;
         r = nsInitialize();
-        if (R_SUCCEEDED(r)) r = show(icon.id, key), nsExit();
+        if (R_SUCCEEDED(r)) r = show(icon.id, key), LOG("[home] what was kept of it forgotten: %x\n", forget(icon.id)), nsExit();
         if (R_FAILED(r)) return why = failed("the HOME menu didn't take it", r), false;
         return true;
     }();
     LOG("[home] %016llx: %s\n", (unsigned long long)icon.id, ok ? "installed" : why.c_str());
     if (ok) return true;
     std::string gone;
-    if (installed(game.id)) remove(game.id, gone);
+    if (installed(s.id)) remove(s.id, gone);
     // the same thing as a file, for another installer
-    const std::string file = "sdmc:/3ds-nx/" + hex16(game.id) + " HOME icon.nsp";
+    const std::string file = CARD "/3ds-nx/" + hex16(s.id) + " HOME icon.nsp";
     if (write_file(file, p.nsp.data(), p.nsp.size())) why += ". It is on the card as " + file.substr(5) + ", for another installer";
     return false;
 }

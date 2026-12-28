@@ -21,6 +21,7 @@
 #include "loader.h"
 #include "service.h"
 #include "services/services.h"
+#include "trace.h"
 
 #ifdef __SWITCH__
 void switch_guest_thread_started();
@@ -229,15 +230,29 @@ static void timeout_thread() {
 }
 
 // ---------------------------------------------------------------- scheduling
-static Thread *best_ready() {
-    Thread *best = nullptr;
+static bool better(const Thread *t, const Thread *best) {
+    return !best || t->priority < best->priority || (t->priority == best->priority && t->ready_seq < best->ready_seq);
+}
+static bool resting(const Thread *t) { return t->rest_until && now_ns() < t->rest_until; }  // (turn_over)
+static int main_priority() {
+    for (const Thread *t : live)
+        if (t->id == 1) return t->priority;
+    return 48;
+}
+// (one that rests is the best only when there is no other, neither ready nor, for `cur`, running; one that rests for the main thread's sake
+// alone, not restless, goes before those worse than it all the same, and keeps the second core's from passing it, as it does on a 3DS)
+static Thread *best_ready(const Thread *cur = nullptr) {
+    Thread *best = nullptr, *last = nullptr;
+    const Thread *holds = nullptr;
+    for (Thread *t : live)
+        if (t->core == 1 && t->status == TStatus::Ready && !t->restless && better(t, holds) && resting(t)) holds = t;
     for (Thread *t : live) {
         if (t->status != TStatus::Ready) continue;
-        if (!best || t->priority < best->priority ||
-            (t->priority == best->priority && t->ready_seq < best->ready_seq))
-            best = t;
+        Thread *&of = resting(t) || (holds && t->core == 1 && t != holds && better(holds, t)) ? last : best;
+        if (better(t, of)) of = t;
     }
-    return best;
+    if (last && !last->restless && (!best || best->priority > main_priority()) && better(last, best) && !(cur && cur->core != 1 && cur->priority <= main_priority())) return last;
+    return best || (cur && cur->core != 1) ? best : last;
 }
 
 static void make_ready(Thread *t, bool front = false) {
@@ -266,19 +281,142 @@ static Thread *beside(const Thread *cur) {
     return nullptr;
 }
 
+// The other way round: a thread of the second core with a better priority than the main one that never waits. One game's goes round its
+// twenty streams of sound with no rest at all: on a 3DS it only wears the second core out, and here nobody else ran again and the game
+// stood still before its first picture (2026-12-26). So one that has hardly waited for anything in half a second is taken for restless: from
+// there on it has the CPU for a turn at a time, and after each the first core's threads go before it for a while, whatever their priority.
+// With none of them ready it goes on as it likes.
+// Until 2026-12-27 20 ms without waiting were enough, and it stayed so for as long as its jobs were longer than a turn. On a console that
+// caught the threads that unpack files in two other games, and from then on the threads at the back of the first core, which have all the
+// time in the world, went before the one that the main thread was waiting for. So it takes a thread that does nothing else, it is forgotten as
+// soon as it rests a fourth of the time, and threads worse than the main one give it most of the time.
+constexpr u64 HOG_NS = 500000000;
+struct Turns {
+    u64 turn, rest;
+};
+static u64 ms_ns(double ms) { return (u64)(ms * 1000000); }
+static Turns turns_with(const Thread *first) {
+    return first && first->priority > main_priority() ? Turns{ms_ns(2), ms_ns(0.5)} : Turns{ms_ns(0.5), ms_ns(4)};
+}
+// And one that does wait, but works long when it works: a game's loader, on the second core with a better priority than the main thread,
+// unpacks the next place of its world for 40 ms while the player walks on. On a 3DS the main thread goes on beside it; here it stood still, two or
+// three pictures lost with the CPU half idle before and after (the user's console, 2026-12-28). So past its first 2 ms without a wait it
+// shares: a third of the time for it, about what a 3DS lets a game have of that core, and the rest for the main thread and those better, as long
+// as they have something to do. Not one of a much better priority: more likely the game's sound, which can't come late.
+constexpr u64 BURST_NS = 2000000, SHARE_TURN_NS = 1000000, SHARE_REST_NS = 2000000;
+constexpr int NEAR_MAIN = 4;
+static u64 share_turn(const Thread *t) { return t->burst + SHARE_TURN_NS < BURST_NS ? BURST_NS - t->burst : SHARE_TURN_NS; }
+static bool shares_with(const Thread *t, const Thread *first) {
+    const int main = main_priority();
+    return second_core && first && first->priority <= main && t->priority + NEAR_MAIN >= main;
+}
+// how much of the time it has waited, since it was last looked at
+static void weigh(Thread *t, u64 now) {
+    if (!t->since) t->since = now, t->waited = 0;
+    const u64 span = now - t->since;
+    if (span < HOG_NS) return;
+    const bool was = t->restless;
+    t->restless = t->waited * (was ? 4 : 20) < span;
+    if (t->restless && !was) {
+        static int told;
+        if (told++ < 5) LOG("[kernel] thread %u, of the second core (priority %d), doesn't wait for anything: it takes turns with the first core's\n", t->id, t->priority);
+    }
+    t->since = now, t->waited = 0;
+}
+static Thread *best_of_first() {
+    Thread *best = nullptr;
+    for (Thread *t : live)
+        if (t->status == TStatus::Ready && t->core != 1 && better(t, best)) best = t;
+    return best;
+}
+// schedule_async is called again by then (the timers' thread does after each timer)
+static void look_again(u64 at) {
+    static u64 set;
+    if (set > now_ns() && set <= at) return;
+    set = at;
+    add_timeout(at, [at] {
+        if (set == at) set = 0;
+    });
+}
+// Whether `cur`, which has the CPU, has to leave it to the first core's threads (one of them is ready).
+static bool turn_over(Thread *cur) {
+    const u64 now = now_ns();
+    weigh(cur, now);
+    if (!cur->restless) {
+        if (!shares_with(cur, best_of_first())) return false;
+        if (now < cur->rest_until) return true;
+        const u64 turn = share_turn(cur);
+        if (now - cur->got < turn) {
+            look_again(cur->got + turn);
+            return false;
+        }
+        cur->rest_until = now + SHARE_REST_NS;
+        look_again(cur->rest_until);
+        static bool told;
+        if (!told) LOG("[kernel] thread %u, of the second core (priority %d), shares its long jobs' time with the main thread's from here on\n", cur->id, cur->priority);
+        told = true;
+        return true;
+    }
+    const Turns with = turns_with(best_of_first());
+    if (now >= cur->rest_until && now - cur->got < with.turn) {
+        look_again(cur->got + with.turn);
+        return false;
+    }
+    if (now >= cur->rest_until) cur->rest_until = now + with.rest;
+    look_again(cur->rest_until);
+    return true;
+}
+static void has_waited(Thread *t) {
+    if (t->core != 1 || !t->waits_since) return;
+    const u64 now = now_ns();
+    t->waited += now - t->waits_since, t->waits_since = 0;
+    t->burst = 0;
+    if (!t->restless) t->rest_until = 0;
+    weigh(t, now);
+}
+static void leaves(Thread *cur) {
+    if (cur->core == 1) cur->burst += now_ns() - cur->got;
+    if (cur->core == 1 && cur->status != TStatus::Ready) cur->waits_since = now_ns();
+}
+
+// Gives the CPU to `next` (or to nobody).
+static void give_cpu(Thread *next, const Thread *cur = nullptr) {
+    if (trace::on.load(std::memory_order_relaxed)) {
+        static u32 who;
+        static u64 since;
+        const u64 t = trace::now();
+        if (who) {
+            const Thread *was = cur ? cur : running;
+            trace::add(trace::GUEST, who, !was ? 0 : was->status == TStatus::Ready ? 1 : was->status == TStatus::WaitSync ? 2 : was->status == TStatus::WaitSleep ? 3 : 4, since, t);
+        }
+        who = next ? next->id : 0, since = t;
+        if (next) next->given = t;
+    }
+    running = next;
+    if (!next) return;
+    next->status = TStatus::Running;
+    if (next->core == 1) {
+        next->got = now_ns();
+        if (const Thread *first = best_of_first()) {
+            if (next->restless) look_again(next->got + turns_with(first).turn);
+            else if (shares_with(next, first)) look_again(next->got + share_turn(next));
+        }
+    }
+    if (next != cur) next->cv.notify_one();
+}
+
 // Gives the CPU to the best ready thread (or to `next`) and, if that is not `cur`, waits until `cur` runs again.
 static void switch_from(Thread *cur, Lock &lk, Thread *next = nullptr) {
     flush_deferred();
+    leaves(cur);
     if (!next) next = best_ready();
     cur->beside_since = 0;
-    running = next;
-    if (next) {
-        next->status = TStatus::Running;
-        if (next != cur) next->cv.notify_one();
-    }
+    give_cpu(next, cur);
     if (next == cur) return;
     kstats.switches++;
     cur->cv.wait(lk, [&] { return running == cur; });
+    if (cur->given && trace::on.load(std::memory_order_relaxed))
+        if (const u64 t = trace::now(); t - cur->given > 150000) trace::add(trace::WAKE, cur->id, 0, cur->given, t);
 }
 
 void resume_thread(Thread *t) {
@@ -286,6 +424,7 @@ void resume_thread(Thread *t) {
     for (auto &o : t->wait_objs) o->remove_waiter(t);
     t->wait_objs.clear();
     t->wait_gen++;
+    has_waited(t);
     make_ready(t);
     t->woken = true;
 }
@@ -315,8 +454,9 @@ static void flush_deferred() {
 void schedule_async() {
     if (running) {
         // the running thread keeps the CPU until its next SVC unless it is told to give way
-        Thread *best = best_ready();
+        Thread *best = best_ready(running);
         if (best && best->priority < running->priority) rt_preempt_flag = 1;
+        else if (running->core == 1 && best_of_first() && turn_over(running)) rt_preempt_flag = 1;
         else if (beside(running)) rt_preempt_flag = 1;
         else if (best && running->beside_since && best->priority == running->priority && real_ns() - running->beside_since > BESIDE_NS) rt_preempt_flag = 1;
         return;
@@ -324,16 +464,19 @@ void schedule_async() {
     flush_deferred();
     Thread *next = best_ready();
     if (!next) return;
-    running = next;
-    next->status = TStatus::Running;
     kstats.wakes++;
-    next->cv.notify_one();
+    give_cpu(next);
 }
 
 void reschedule(Lock &lk) {
     Thread *cur = current_thread();
-    Thread *best = best_ready();
+    Thread *best = best_ready(cur);
     if (!best) return;
+    if (cur->core == 1 && best_of_first() && turn_over(cur)) {
+        make_ready(cur);
+        switch_from(cur, lk);  // (cur rests now, so it goes to another; chosen there, after the updates put off, which may wake a better one)
+        return;
+    }
     if (best->priority >= cur->priority) {
         if (Thread *t = beside(cur)) {
             static bool told;
@@ -411,11 +554,8 @@ void run_blocked(Lock &lk, const std::function<void()> &work) {
     cur->status = TStatus::WaitSleep;  // with no timeout set: nothing resumes it but the end of this
     cur->wait_gen++;
     flush_deferred();
-    running = best_ready();
-    if (running) {
-        running->status = TStatus::Running;
-        running->cv.notify_one();
-    }
+    leaves(cur);
+    give_cpu(best_ready());
     lk.unlock();
     g_blocked_work++;
     if (g_exiting) {
@@ -426,6 +566,7 @@ void run_blocked(Lock &lk, const std::function<void()> &work) {
     g_blocked_work--;
     if (g_exiting) park_for_exit();
     lk.lock();
+    has_waited(cur);
     make_ready(cur, true);
     schedule_async();  // takes the CPU if it's free, and asks a thread of lower priority for it otherwise
     cur->cv.wait(lk, [&] { return running == cur; });
@@ -592,6 +733,8 @@ std::shared_ptr<Thread> create_thread(u32 entry, u32 arg, u32 stack_top, s32 pri
     pthread_attr_init(&attr);
 #ifdef __SWITCH__
     pthread_attr_setstacksize(&attr, 8 << 20);  // from the heap, not reserved address space: 64 MB a thread would add up
+#elif defined(_WIN32)
+    pthread_attr_setstacksize(&attr, 8 << 20);  // (all of it counts against the memory the system promises, used or not)
 #else
     pthread_attr_setstacksize(&attr, 64 << 20);
 #endif
@@ -619,12 +762,7 @@ static void thread_exit_locked(Thread *t, Lock &lk) {
                 m->lock_count = 1;
                 m->release(t);
             }
-    Thread *next = best_ready();
-    running = next;
-    if (next) {
-        next->status = TStatus::Running;
-        next->cv.notify_one();
-    }
+    give_cpu(best_ready());
     lk.unlock();
     pthread_exit(nullptr);
 }
@@ -720,6 +858,7 @@ std::vector<std::pair<u32, u32>> writable_ranges() {
 
 // linear heap allocator: first fit over free ranges
 static std::map<u32, u32> linear_free;  // base -> size
+static u32 game_linear;  // linear memory the game itself has asked for (linear_used counts what this runtime takes for it too)
 
 static u32 linear_alloc(u32 size) {
     for (auto it = linear_free.begin(); it != linear_free.end(); ++it) {
@@ -734,9 +873,20 @@ static u32 linear_alloc(u32 size) {
     return 0;
 }
 
-u32 alloc_linear(u32 size) { return linear_alloc((size + 0xFFF) & ~0xFFFu); }
+u32 alloc_linear(u32 size) {
+    const u32 a = linear_alloc((size + 0xFFF) & ~0xFFFu);
+    if (!a) LOG("[kernel] no %u KB of linear memory: %u KB in use, %u KB of them the game's, whose memory is %u KB\n", size >> 10, linear_used >> 10, game_linear >> 10, g_game.app_memory >> 10);
+    return a;
+}
 
-static void linear_free_range(u32 a, u32 size) {
+static bool linear_free_range(u32 a, u32 size) {
+    // What is free already stays as it is: a game that gives back nothing (0 bytes) at the end of its memory left the whole free block there
+    // with that size, and there was no place for the shared font.
+    if (auto it = linear_free.upper_bound(a); (it != linear_free.end() && it->first < a + size) ||
+                                              (it != linear_free.begin() && std::prev(it)->first + std::prev(it)->second > a)) {
+        LOG("[svc] ControlMemory: %u KB at %08x given back that were free already\n", size >> 10, a);
+        return false;
+    }
     linear_free[a] = size;
     linear_used -= size;
     // merge neighbours
@@ -754,6 +904,7 @@ static void linear_free_range(u32 a, u32 size) {
         it->second += n->second;
         linear_free.erase(n);
     }
+    return true;
 }
 
 // ---------------------------------------------------------------- SVCs
@@ -789,8 +940,16 @@ static u32 svc_control_memory(CPU *c) {
     case 3: {  // COMMIT
         u32 a;
         if (linear) {
+            // No more than the application's memory, as on a 3DS: there is more here, and a game that asks until it is refused took all of it,
+            // with no place left for the shared font (2026-12-27).
+            if ((u64)game_linear + size > g_game.app_memory) {
+                static int told;
+                if (told++ < 4) LOG("[svc] ControlMemory: %u KB more of linear memory, past the application's %u KB: refused\n", size >> 10, g_game.app_memory >> 10);
+                return RES_OUT_OF_MEMORY;
+            }
             a = linear_alloc(size);
             if (!a) return RES_OUT_OF_MEMORY;
+            game_linear += size;
         } else {
             a = addr0;
             // a game in a larger memory mode (loader.cpp) can commit past the standard 64 MB heap
@@ -807,7 +966,11 @@ static u32 svc_control_memory(CPU *c) {
         return RES_OK;
     }
     case 1: {  // FREE
-        if (addr0 >= mem::LINEAR_BASE && addr0 < mem::LINEAR_BASE + mem::LINEAR_SIZE) linear_free_range(addr0, size);
+        c->r[1] = addr0;
+        if (!size) return RES_OK;
+        if (addr0 >= mem::LINEAR_BASE && addr0 < mem::LINEAR_BASE + mem::LINEAR_SIZE) {
+            if (linear_free_range(addr0, size)) game_linear -= std::min(game_linear, size);
+        }
         else heap_size -= std::min(heap_size, size);
         remove_region(addr0, size);
         c->r[1] = addr0;
@@ -1570,11 +1733,12 @@ void dump_threads() {
                      t->cpu.r[2], t->cpu.r[3], t->cpu.r[4], t->cpu.r[5], t->cpu.r[6], t->cpu.r[7], t->cpu.r[8], t->cpu.r[9], t->cpu.r[10],
                      t->cpu.r[11], t->cpu.r[12]);
             w += regs;
-            w += guest_stack_scan(t);
         }
-        LOG("[thread %u] prio %d %s pc=%08x lr=%08x sp=%08x arb=%08x%s\n", t->id, t->priority, st[(int)t->status],
+        if (t->status != TStatus::Dead && t->status != TStatus::Dormant) w += guest_stack_scan(t);
+        LOG("[thread %u] core %d prio %d %s pc=%08x lr=%08x sp=%08x arb=%08x%s\n", t->id, t->core, t->priority, st[(int)t->status],
             t->cpu.pc, t->cpu.r[14], t->cpu.r[13], t->arb_addr, w.c_str());
     }
+    gsp_describe();
 }
 
 void describe_hang(char *out, size_t n) {

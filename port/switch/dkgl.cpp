@@ -48,16 +48,18 @@
 
 #include "rt.h"
 #include "shader_text.h"
+#include "trace.h"
 
 namespace {
-constexpr u32 WIN_W = 1280, WIN_H = 720;
+constexpr u32 WIN_W = 1280, WIN_H = 720;  // the window's size until dkgl_window gives another
+u32 win_w = WIN_W, win_h = WIN_H;
 #ifdef DKGL_DRAKO
 // The Switch 2 (drako3d, its GPU's own machine code, compiled by uam2): a folder and a game pack of its own, beside the Switch's, as
 // tools/switch/dk_shaders.py (set_target switch2) writes them
-const char *const k_shader_dir = "sdmc:/3ds-nx/dksh2";
+const char *const k_shader_dir = CARD "/3ds-nx/dksh2";
 #define DKGL_GAME_PACK "shaders2"
 #else
-const char *const k_shader_dir = "sdmc:/3ds-nx/dksh";
+const char *const k_shader_dir = CARD "/3ds-nx/dksh";
 #define DKGL_GAME_PACK "shaders"
 #endif
 
@@ -87,7 +89,7 @@ u64 n_alpha_dst;                                              // blend states wh
 u32 align_up(u32 v, u32 a) { return (v + a - 1) / a * a; }
 
 // The GPU refused something: the next start runs with the trace on by itself (TRACE_FLAG), and so names the operation.
-#define TRACE_FLAG "sdmc:/3ds-nx/dkgl_trace_next"
+#define TRACE_FLAG CARD "/3ds-nx/dkgl_trace_next"
 void trace_next_start() {
     if (FILE *f = fopen(TRACE_FLAG, "w")) fclose(f);
 }
@@ -219,13 +221,15 @@ void cmd_more(void *, DkCmdBuf c, size_t min_size) {
 struct ListTimes {
     struct {
         volatile u64 value, at;
-    } began, done, pixels;
+    } began, done, pixels, shown[2];  // shown: the screens put on the display, with their filter (dkgl_mark)
 };
 DkMemBlock times_mem;
 int list_times = 3;  // (dkgl.txt: times, bits) 1 the lists' times, 2 the pixels shaded
 u64 times_last, times_pixels, gpu_ns, gpu_pixels;  // (the end of the last list read; the sums since the last line in the log)
 u64 gpu_recent;  // (the sum since depth_first_step last looked)
 u64 gpu_total;   // (since the start: dkgl_gpu_time)
+u64 shown_total, over_total;  // (of it, between the marks; after the second one: the menu)
+bool shown_marks[CMD_SLICES];  // the list has both
 DkGpuAddr times_of(u32 slice, size_t what) { return dkMemBlockGetGpuAddr(times_mem) + slice * sizeof(ListTimes) + what; }
 void times_read(u32 slice) {  // (a list the GPU is done with)
     ListTimes &t = ((ListTimes *)dkMemBlockGetCpuAddr(times_mem))[slice];
@@ -234,12 +238,18 @@ void times_read(u32 slice) {  // (a list the GPU is done with)
         const u64 ns = dkTimestampToNs(done - from);
         gpu_ns += ns, gpu_recent += ns, gpu_total += ns, gpu_pixels += pixels - std::min<u64>(pixels, times_pixels);
     }
+    if (shown_marks[slice] && t.shown[1].at > t.shown[0].at) {
+        shown_total += dkTimestampToNs(t.shown[1].at - t.shown[0].at);
+        if (done > t.shown[1].at) over_total += dkTimestampToNs(done - t.shown[1].at);
+    }
+    shown_marks[slice] = false;
     times_last = std::max(times_last, done), times_pixels = pixels;
 }
 
 void begin_list() {
     slice_now = (slice_now + 1) % CMD_SLICES;
     if (slice_used[slice_now]) {
+        trace::Timer t(trace::GPU_WAIT, 1);
         dkFenceWait(&slice_fence[slice_now], -1);
         times_read(slice_now);
     }
@@ -276,7 +286,10 @@ void submit(bool wait) {
     submit_serial++;
     n_submits++;
     if (wait) {
-        dkQueueWaitIdle(queue);
+        {
+            trace::Timer t(trace::GPU_WAIT, 2);
+            dkQueueWaitIdle(queue);
+        }
         n_waits++;
         for (DkMemBlock b : cmd_extra) std::erase(live_blocks, b), dkMemBlockDestroy(b);
         cmd_extra.clear();
@@ -533,7 +546,7 @@ Table<Vao> vaos;
 Table<ShaderObj> shader_objs;
 Table<Program> programs;
 Table<Pipeline> pipelines;
-GLuint window_tex;  // framebuffer 0's colour
+GLuint window_tex;  // framebuffer 0's colour: the display's next image itself, or one of its own where that is turned over on its way out
 constexpr int SWAP_IMAGES = 3;  // (with two, one shown and one queued, the next frame waits for the display whatever the swap interval)
 DkImage swap_img[SWAP_IMAGES];
 DkMemBlock swap_mem;
@@ -623,8 +636,21 @@ void keep_or_play() {
 void keep(DkPrimitive prim, DkIdxFormat format, DkGpuAddr indices, u32 count, u32 first) { kept.push_back({sent, prim, format, indices, count, first}); }
 void ring_wrapped() { gs.const_dirty = true, gs.dirty |= D_VERTEX | D_UBO; }  // (the constant attributes' block is in the scratch ring)
 
+// Framebuffer 0 is drawn in the display's own image, taken at the first use of a picture. It was drawn in another and copied whole (until
+// 2026-12-23): at 1080 lines, 16 MB of memory read and written at each picture.
+int window_slot = -1;  // the display's image taken; -1 none yet
+Tex *window_color() {
+    Tex *t = texs.get(window_tex);
+    if (flip_present) return t;
+    if (!swapchain) return nullptr;
+    if (window_slot < 0) {
+        trace::Timer w(trace::GPU_WAIT, 3);
+        window_slot = dkQueueAcquireImage(queue, swapchain), t->img = swap_img[window_slot];
+    }
+    return t;
+}
 Tex *fbo_color(GLuint fbo) {
-    if (!fbo) return texs.get(window_tex);
+    if (!fbo) return window_color();
     Fbo *f = fbos.get(fbo);
     return f ? texs.get(f->color) : nullptr;
 }
@@ -948,6 +974,7 @@ void game_pack_load() {
     snprintf(path, sizeof path, "%s/" DKGL_GAME_PACK ".bin", ::dkgl_game_pack);
     FILE *b = fopen(path, "rb");
     if (!b) return;
+    setvbuf(b, nullptr, _IONBF, 0);  // (one read, straight into place)
     fseek(b, 0, SEEK_END);
     const u64 size = (u64)ftell(b);
     u8 *all = size && size <= (256ull << 20) ? (u8 *)malloc((size_t)size) : nullptr;
@@ -2804,6 +2831,16 @@ extern "C" unsigned long long dkgl_gpu_time(void) {
     }
     return gpu_total;
 }
+// around the drawing of the screens on the display (end: after it), and what the GPU has spent between the two since the start
+extern "C" void dkgl_mark(int end) {
+    static u64 list;
+    if (!(list_times & 1) || (end && list != submit_serial)) return;  // (the two in one list, or none)
+    play_kept();
+    dkCmdBufReportCounter(cmd, DkCounter_Timestamp, times_of(slice_now, offsetof(ListTimes, shown) + (end ? sizeof(ListTimes::shown) / 2 : 0)));
+    list = submit_serial, shown_marks[slice_now] = end != 0;
+}
+extern "C" unsigned long long dkgl_shown_time(void) { return shown_total; }
+extern "C" unsigned long long dkgl_over_time(void) { return over_total; }
 extern "C" void dkgl_wait(void) {
     if (draws_in_list) submit(true);
 }
@@ -2907,7 +2944,7 @@ void APIENTRY dk_GetProgramBinary(GLuint, GLsizei, GLsizei *len, GLenum *, void 
 
 // ---------------------------------------------------------------- the device, made and shown
 void read_knobs() {
-    FILE *f = fopen("sdmc:/3ds-nx/dkgl.txt", "r");
+    FILE *f = fopen(CARD "/3ds-nx/dkgl.txt", "r");
     if (!f) return;
     char line[128], key[32];
     int v;
@@ -2950,6 +2987,12 @@ void read_knobs() {
     LOG("[dk] dkgl.txt: flip_winding %d, flip_present %d, %u draws a list, trace %d\n", flip_winding, flip_present, list_limit, trace);
 }
 
+void window_storage() {
+    Tex &t = *texs.get(window_tex);
+    if (flip_present) return tex_storage(t, false, win_w, win_h, 1);
+    t.has_img = true, t.w = win_w, t.h = win_h, t.levels = 1;  // (window_color gives it its image)
+    gs.dirty |= D_RT;
+}
 bool dk_start() {
     if (dk_ready) return true;
     mkdir(k_shader_dir, 0777);
@@ -3010,19 +3053,21 @@ bool dk_start() {
         dkImageDescriptorInitialize(&image_desc[0], &v, false, false);
     }
     window_tex = texs.make();
-    tex_storage(*texs.get(window_tex), false, WIN_W, WIN_H, 1);
+    window_storage();
     dk_ready = true;
     LOG("[dk] deko3d device made: %u MB of command memory, %u MB for uploads; trace %s\n", CMD_SLICES * CMD_SLICE >> 20, stage.size >> 20,
         trace ? "on (every operation waited for: slow; trace = 0 in sdmc:/3ds-nx/dkgl.txt turns it off)" : "off");
     return true;
 }
 
+void *window_of;  // (dkgl_window makes the images again)
 bool dk_window(void *native_window) {
+    window_of = native_window;
     DkImageLayoutMaker lm;
     dkImageLayoutMakerDefaults(&lm, dev);
     lm.flags = DkImageFlags_UsageRender | DkImageFlags_UsagePresent | DkImageFlags_Usage2DEngine;
     lm.format = DkImageFormat_RGBA8_Unorm;
-    lm.dimensions[0] = WIN_W, lm.dimensions[1] = WIN_H;
+    lm.dimensions[0] = win_w, lm.dimensions[1] = win_h;
     DkImageLayout layout;
     dkImageLayoutInitialize(&layout, &lm);
     const u32 size = align_up((u32)dkImageLayoutGetSize(&layout), std::max<u32>(dkImageLayoutGetAlignment(&layout), 0x1000));
@@ -3041,7 +3086,32 @@ bool dk_window(void *native_window) {
     return true;
 }
 
+// the display's images and framebuffer 0 at another size: the console went into its dock or out of it, or the option changed
+bool window_again(u32 w, u32 h) {
+    if (swapchain) dkSwapchainDestroy(swapchain), swapchain = nullptr;
+    window_slot = -1;
+    if (swap_mem) std::erase(live_blocks, swap_mem), dkMemBlockDestroy(swap_mem), swap_mem = nullptr;
+    win_w = w, win_h = h;
+    if (!dk_window(window_of)) return false;
+    window_storage();
+    return texs.get(window_tex)->has_img;
+}
+
 }  // namespace
+// (the GPU thread's; before the device is made, whoever makes it) false: that size couldn't be had, and the window is as it was
+extern "C" int dkgl_window(unsigned w, unsigned h) {
+    if (w == win_w && h == win_h) return true;
+    if (!dk_ready) {
+        win_w = w, win_h = h;
+        return true;
+    }
+    const u32 was_w = win_w, was_h = win_h;
+    submit(true);
+    if (window_again(w, h)) return true;
+    submit(true);
+    window_again(was_w, was_h);
+    return false;
+}
 #ifdef DKGL_DRAKO
 extern "C" void drako3d_lib_exit();  // (third_party/drako3d, source/ampere/dk_device.cpp)
 #endif
@@ -3060,29 +3130,42 @@ void dk_close() {
     // framebufferCreate gave 0x2559 and it ended in a data abort, 2026-12-17)
     drako3d_lib_exit();
 #endif
-    dev = nullptr, queue = nullptr, cmd = nullptr, swapchain = nullptr, dk_ready = false;
+    dev = nullptr, queue = nullptr, cmd = nullptr, swapchain = nullptr, dk_ready = false, window_slot = -1;
 }
 
 void dk_swap() {
     play_kept();
     depth_first_step();
-    Tex *win = texs.get(window_tex);
-    const int slot = dkQueueAcquireImage(queue, swapchain);
-    DkImageView dv;
-    dkImageViewDefaults(&dv, &swap_img[slot]);
-    const DkImageView sv = view_of(*win);
-    const DkImageRect r{0, 0, 0, WIN_W, WIN_H, 1};
+    Tex *win = window_color();
+    int slot = window_slot;
+    if (flip_present) {
+        trace::Timer w(trace::GPU_WAIT, 3);
+        slot = dkQueueAcquireImage(queue, swapchain);
+    }
+    window_slot = -1;
     dkCmdBufBarrier(cmd, DkBarrier_Fragments, 0);
-    trace_op("the copy of the window's image to the display's image %d", slot);
-    dkCmdBufBlitImage(cmd, &sv, &r, &dv, &r, flip_present ? DkBlitFlag_FlipY : 0, 0);
-    trace_check();
+    if (flip_present) {
+        DkImageView dv;
+        dkImageViewDefaults(&dv, &swap_img[slot]);
+        const DkImageView sv = view_of(*win);
+        const DkImageRect r{0, 0, 0, win_w, win_h, 1};
+        trace_op("the copy of the window's image to the display's image %d", slot);
+        dkCmdBufBlitImage(cmd, &sv, &r, &dv, &r, DkBlitFlag_FlipY, 0);
+        trace_check();
+    }
     // this frame's fence: what was deleted during it is freed when the GPU has passed it
     FrameFence &ff = frame_fence[frame_fence_now];
-    if (ff.active) dkFenceWait(&ff.fence, -1), release_up_to(ff.serial);
+    if (ff.active) {
+        trace::Timer w(trace::GPU_WAIT, 4);
+        dkFenceWait(&ff.fence, -1), release_up_to(ff.serial);
+    }
     dkCmdBufSignalFence(cmd, &ff.fence, false);
     ff.serial = submit_serial, ff.active = true;
     frame_fence_now = (frame_fence_now + 1) % FRAME_FENCES;
-    submit(false);
+    {
+        trace::Timer w(trace::STEP, trace::S_SEND);
+        submit(false);
+    }
     static bool refused;
     if (!refused && dkQueueIsInErrorState(queue)) {
         refused = true;
@@ -3090,7 +3173,11 @@ void dk_swap() {
         fault_scan();
         LOG("[dk] the GPU's queue is in its error state: the next start runs with the trace on, to name the operation\n");
     }
-    dkQueuePresentImage(queue, swapchain, slot);
+    {
+        trace::Timer w(trace::STEP, trace::S_SHOW);
+        dkQueuePresentImage(queue, swapchain, slot);
+    }
+    trace::Timer w(trace::STEP, trace::S_FENCES);
     for (auto &f : frame_fence)
         if (f.active && dkFenceWait(&f.fence, 0) == DkResult_Success) release_up_to(f.serial), f.active = false;
     gs.dirty |= D_RT;

@@ -19,7 +19,8 @@ A third one, ours (marked `3ds-nx patch 3`; `third_party/drako3d` has it too):
    held before in its right half.
 
 Built by `tools/switch/build_switch.py --backend deko3d` (`deko3d_items`), its debug variant unless `DK_RELEASE=1`,
-in place of devkitPro's `libdeko3dd.a` / `libdeko3d.a`.
+in place of devkitPro's `libdeko3dd.a` / `libdeko3d.a`. The DS's and the Game Boys' parts of the NRO (`apart`)
+and `build_ds.py` use it too.
 
 Not fixed here: after an indexed draw with a vertex offset, the draw macro leaves the base vertex register wrong
 for later draws. `dkgl.cpp` never passes a vertex offset (it moves the arrays' start instead).

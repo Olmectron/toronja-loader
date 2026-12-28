@@ -76,7 +76,7 @@ std::atomic<long long> g_look_until{0};  // steady clock ms
 std::atomic<u32> g_look_key{0};
 std::mutex g_radio;  // the local wireless's state: one of the calls below, or the worker's scan, at a time
 enum { IDLE, STATION, HOSTING, JOINED } g_radio_state = IDLE;
-bool g_ldn;
+std::atomic<bool> g_ldn;
 
 std::mutex g_host_mutex;
 bool g_hosting;
@@ -84,6 +84,23 @@ u32 g_host_key;
 std::vector<u8> g_advert;
 
 long long now_ms() { return std::chrono::duration_cast<milliseconds>(Clock::now().time_since_epoch()).count(); }
+
+// what the frontend tells the player (began)
+std::atomic<int> g_began{0};
+std::atomic<long long> g_used{-1000000};
+std::atomic<bool> g_refused{false};
+void used() {
+    const long long t = now_ms();
+    if (t - g_used.exchange(t) > 30000) g_refused = false, g_began++;
+}
+void refused(bool is) {  // (told when it changes: also that it works after all, with flight mode turned off meanwhile)
+    if (g_refused.exchange(is) != is) g_began++;
+}
+void not_even_started() {
+    const long long t = now_ms();
+    const bool again = t - g_used.exchange(t) > 30000;
+    if (!g_refused.exchange(true) || again) g_began++;
+}
 u16 scene_of(u32 key) { return (u16)(key ^ key >> 16) | 0x8000; }
 
 void heard(const Found &room, u32 key) {
@@ -102,23 +119,27 @@ void rx_loop() {
         const int s = g_sock;
         pollfd p{s, POLLIN, 0};
         if (s < 0 || poll(&p, 1, 100) <= 0) continue;
-        sockaddr_in from{};
-        socklen_t fl = sizeof from;
-        const ssize_t n = recvfrom(s, buf.data(), buf.size(), MSG_DONTWAIT, (sockaddr *)&from, &fl);
-        if (n < 5) continue;
-        const u32 addr = ntohl(from.sin_addr.s_addr);
-        if (!memcmp(buf.data(), BEACON, 4)) {
-            if (n < 8 || (size_t)n - 8 > ADVERT_MAX || g_mode != NETWORK || addr == ntohl(gethostid())) continue;
-            Found f{};
-            u32 key;
-            memcpy(&key, buf.data() + 4, 4);
-            f.addr = addr;
-            f.advert_size = (u16)(n - 8);
-            memcpy(f.advert, buf.data() + 8, n - 8);
-            heard(f, key);
-            continue;
+        // (all that waits, each time. One at a time, what came was seen to stay more than a second behind)
+        for (int k = 0; k < 64; k++) {
+            sockaddr_in from{};
+            socklen_t fl = sizeof from;
+            const ssize_t n = recvfrom(s, buf.data(), buf.size(), MSG_DONTWAIT, (sockaddr *)&from, &fl);
+            if (n < 0) break;
+            if (n < 5) continue;
+            const u32 addr = ntohl(from.sin_addr.s_addr);
+            if (!memcmp(buf.data(), BEACON, 4)) {
+                if (n < 8 || (size_t)n - 8 > ADVERT_MAX || g_mode != NETWORK || addr == ntohl(gethostid())) continue;
+                Found f{};
+                u32 key;
+                memcpy(&key, buf.data() + 4, 4);
+                f.addr = addr;
+                f.advert_size = (u16)(n - 8);
+                memcpy(f.advert, buf.data() + 8, n - 8);
+                heard(f, key);
+                continue;
+            }
+            if (g_receiver) g_receiver(addr, buf.data(), (size_t)n);
         }
-        if (g_receiver) g_receiver(addr, buf.data(), (size_t)n);
     }
 }
 
@@ -189,29 +210,33 @@ void radio_idle() {
     g_radio_state = IDLE;
 }
 
-// (g_radio held) one look around for rooms of this key
-void radio_scan(u32 key) {
+// (g_radio held) one look around for rooms of this key. False: it couldn't be
+bool radio_scan(u32 key) {
     if (g_radio_state == IDLE) {
         const Result rc = ldnOpenStation();
         if (R_FAILED(rc)) {
             static Result told;
             if (rc != told) LOG("[localplay] local wireless can't look for rooms (ldnOpenStation %x)\n", rc), told = rc;
-            return;
+            refused(true);
+            return false;
         }
-        g_radio_state = STATION;
+        g_radio_state = STATION, refused(false);
     }
-    if (g_radio_state != STATION) return;
+    if (g_radio_state != STATION && g_radio_state != HOSTING) return false;
     LdnScanFilter filter{};
     filter.network_id.intent_id.local_communication_id = -1;  // (the title this runs as)
     filter.network_id.intent_id.scene_id = scene_of(key);
     filter.flags = LdnScanFilterFlag_IntentId;
     std::vector<LdnNetworkInfo> list(8);
     s32 n = 0;
+    const long long from = now_ms();
     const Result rc = ldnScan(0, &filter, list.data(), (s32)list.size(), &n);
+    static bool timed[2];
+    if (bool &told = timed[g_radio_state == HOSTING]; !told) told = true, LOG("[localplay] a look around%s takes %lld ms (%x)\n", g_radio_state == HOSTING ? " with a room open" : "", now_ms() - from, rc);
     if (R_FAILED(rc)) {
         static Result told;
         if (rc != told) LOG("[localplay] ldnScan: %x\n", rc), told = rc;
-        return;
+        return false;
     }
     list.resize(std::clamp<s32>(n, 0, 8));
     const auto now = Clock::now();
@@ -227,18 +252,25 @@ void radio_scan(u32 key) {
         heard(f, key);
     }
     g_networks.erase(std::remove_if(g_networks.begin(), g_networks.end(), [&](const Network &k) { return now - k.at > HEARD_FOR * 4; }), g_networks.end());
+    return true;
 }
 
 void worker_loop() {
-    auto beacon_at = Clock::now();
+    auto beacon_at = Clock::now(), scan_at = beacon_at;
     while (!g_worker_quit) {
         if (g_mode == WIRELESS) {
             std::unique_lock<std::mutex> lk(g_radio);
             const bool looking = now_ms() < g_look_until;
             if (looking && (g_radio_state == IDLE || g_radio_state == STATION)) {
-                radio_scan(g_look_key);
-                continue;  // (a scan takes its time: straight on to the next)
+                if (radio_scan(g_look_key)) continue;  // (a scan takes its time: straight on to the next)
+                lk.unlock();
+                std::this_thread::sleep_for(milliseconds(450));  // (refused at once: flight mode)
+                continue;
             }
+            // with a room of its own, for who asks even then: now and then, for others don't hear the room while its radio is elsewhere, and
+            // not at a fixed time, or two that do the same could miss each other for long
+            if (!looking || g_radio_state != HOSTING) scan_at = Clock::now() + milliseconds(700 + randomGet64() % 800);
+            else if (Clock::now() >= scan_at) radio_scan(g_look_key), scan_at = Clock::now() + milliseconds(1500 + randomGet64() % 1500);
             if (!looking && g_radio_state == STATION) {
                 radio_idle();  // (nobody is looking any more: the console's Wi-Fi back to what it was doing)
                 std::lock_guard<std::mutex> hl(g_heard_mutex);
@@ -278,6 +310,7 @@ bool start(Receiver receiver) {
         Result rc = ldnInitialize(LdnServiceType_User);
         if (R_FAILED(rc)) {
             LOG("[localplay] no local wireless (ldnInitialize %x)\n", rc);
+            not_even_started();
             return false;
         }
         g_ldn = true;
@@ -337,7 +370,7 @@ void identity(uint64_t *seed, uint16_t name[10], uint8_t mac[6]) {
     static bool made;
     if (!made) {
         made = true;
-        const char *path = "sdmc:/3ds-nx/localplay_id.bin";
+        const char *path = CARD "/3ds-nx/localplay_id.bin";
         if (FILE *f = fopen(path, "rb")) {
             if (fread(&id, 1, 8, f) != 8) id = 0;
             fclose(f);
@@ -380,21 +413,28 @@ void identity(uint64_t *seed, uint16_t name[10], uint8_t mac[6]) {
     mac[3] = (u8)(id >> 8), mac[4] = (u8)(id >> 24), mac[5] = (u8)(id >> 40);
 }
 
+int began() { return g_began; }
+const char *began_words() { return g_mode == NETWORK ? BY_NETWORK : g_refused ? NO_WIRELESS : BY_WIRELESS; }
+
 bool host(uint32_t key, int max_nodes, const uint8_t *advert, size_t size) {
     if (!g_started) return false;
+    used();
     {
         std::lock_guard<std::mutex> lk(g_host_mutex);
         g_host_key = key;
         g_advert.assign(advert, advert + std::min(size, ADVERT_MAX));
     }
     if (g_mode == WIRELESS) {
+        g_look_until = 0;
         std::lock_guard<std::mutex> lk(g_radio);
         radio_idle();
         Result rc = ldnOpenAccessPoint();
         if (R_FAILED(rc)) {
             LOG("[localplay] no room: ldnOpenAccessPoint %x (is the console's wireless on, and flight mode off?)\n", rc);
+            refused(true);
             return false;
         }
+        refused(false);
         const LdnSecurityConfig sec = security();
         const LdnUserConfig usr = user();
         LdnNetworkConfig net{};
@@ -414,7 +454,9 @@ bool host(uint32_t key, int max_nodes, const uint8_t *advert, size_t size) {
         LdnIpv4Address address{};
         LdnSubnetMask mask{};
         const Result rc2 = ldnGetIpv4Address(&address, &mask);
-        LOG("[localplay] local wireless room made, address %08x (advert %x, address %x)\n", address.addr, rc, rc2);
+        LdnNetworkInfo info{};
+        ldnGetNetworkInfo(&info);
+        LOG("[localplay] local wireless room made on channel %d, address %08x (advert %x, address %x)\n", info.common.channel, address.addr, rc, rc2);
         if (!open_socket()) {
             radio_idle();
             return false;
@@ -443,6 +485,7 @@ void unhost() {
 }
 
 size_t scan(uint32_t key, Found *out, size_t max) {
+    used();
     g_look_key = key;
     g_look_until = now_ms() + LOOK_FOR.count();
     std::lock_guard<std::mutex> lk(g_heard_mutex);
@@ -500,7 +543,8 @@ bool join(const Found &room, uint32_t *host_addr) {
         return false;
     }
     *host_addr = info.nodes[0].ip_addr.addr;
-    LOG("[localplay] on the room's network: this console %08x, its host %08x\n", address.addr, *host_addr);
+    LOG("[localplay] on the room's network, channel %d, signal %d of 3: this console %08x, its host %08x\n", info.common.channel, info.common.link_level,
+        address.addr, *host_addr);
     return true;
 }
 
@@ -518,3 +562,5 @@ bool send(uint32_t to, const uint8_t *data, size_t size) {
 }
 
 }  // namespace localplay
+
+bool switch_ldn_taken() { return localplay::g_ldn; }  // (for share_switch.cpp)

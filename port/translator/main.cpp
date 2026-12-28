@@ -2,7 +2,7 @@
 //   translate <code.bin> <the seven numbers of Source> <out.nxm> <interface hash> [threads] [lo-hi ...] [romfs=<file>] [update=<file>]
 //   translate <code.bin> <the seven numbers of Source> <folder> asm [threads] [lo-hi ...]...  the functions as assembly, one by one
 // lo-hi: ranges of safe code, in hex; +lo-hi: of code a mod put in the data
-#ifdef TRANSLATOR_PC
+#if defined(TRANSLATOR_PC) && !defined(TRANSLATOR_X64)
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>

@@ -1,15 +1,21 @@
 // The two processors' address maps, as page tables of 4 KB pages, and their I/O registers.
-#include "ds.h"
+#include "dsi.h"
+#include "nap.h"
 
 #include <algorithm>
-#include <chrono>
-#include <thread>
+#include <atomic>
 
 namespace ds {
 
 static const u32 BANK_OFF[9] = {0x00000, 0x20000, 0x40000, 0x60000, 0x80000, 0x90000, 0x94000, 0x98000, 0xa0000};
 static const u32 BANK_SIZE[9] = {0x20000, 0x20000, 0x20000, 0x20000, 0x10000, 0x4000, 0x4000, 0x8000, 0x4000};
 static const u32 NONE = ~0u;
+
+void vram_stamp(Ds &d, int bank) {
+    static std::atomic<u32> last{0};  // (never the same twice, for whichever DS)
+    for (int b = 0; b < 9; b++)
+        if (bank < 0 || b == bank) d.bank_stamp[b] = ++last;
+}
 
 // each bank's place, from its VRAMCNT: the 16 KB pieces of each region it covers
 static void map_vram(Ds &d) {
@@ -114,6 +120,12 @@ static void map_vram(Ds &d) {
             break;
         }
     }
+    d.banks_open = 0;
+    auto opens = [&](const auto &map) {
+        for (u32 m : map)
+            if (m != NONE) d.banks_open |= 1u << k_bank_of[m >> 14];
+    };
+    opens(d.map_lcdc), opens(d.map_bga), opens(d.map_bgb), opens(d.map_obja), opens(d.map_objb), opens(d.map_arm7);
 }
 
 u8 *vram_at(Ds &d, const u32 *map, int pieces, u32 off) {
@@ -161,7 +173,7 @@ void vram_lend(Ds &d, int bank) {
 void remap_vram(Ds &d);
 bool vram_wait(Ds &d) {
     if (d.cap_bank < 0) return false;
-    while (!__atomic_load_n(&d.cap_done, __ATOMIC_ACQUIRE)) std::this_thread::sleep_for(std::chrono::microseconds(50));
+    while (!__atomic_load_n(&d.cap_done, __ATOMIC_ACQUIRE)) dsnap::nap();
     d.cap_bank = -1;
     remap_vram(d);
     return true;
@@ -193,7 +205,7 @@ void map_memory(Ds &d) {
     u8 **pt = d.c9.pt;
     const u8 **px = d.c9.ptx;
     for (u32 p = 0; p < (1u << 20); p++) pt[p] = nullptr;
-    for (u32 a = 0x02000000; a < 0x03000000; a += 0x1000) pt[a >> 12] = d.main_ram + (a & 0x3fffff);
+    for (u32 a = 0x02000000; a < 0x03000000; a += 0x1000) pt[a >> 12] = d.main_ram + (a & d.ram_mask);
     for (u32 a = 0x03000000; a < 0x04000000; a += 0x1000) {
         switch (d.wramcnt & 3) {
         case 0: pt[a >> 12] = d.swram + (a & 0x7fff); break;
@@ -209,6 +221,7 @@ void map_memory(Ds &d) {
     for (u32 a = 0x05000000; a < 0x06000000; a += 0x1000) pt[a >> 12] = nullptr;
     for (u32 a = 0x07000000; a < 0x08000000; a += 0x1000) pt[a >> 12] = nullptr;
     vram_pages9(d);
+    if (d.dsi) dsi_map(d, d.c9);
     for (u32 a = 0xffff0000; a != 0; a += 0x1000) pt[a >> 12] = d.bios9 + (a & 0x7fff);
     // the TCMs over everything else
     if (d.c9.cp15_ctrl & (1u << 18)) {
@@ -226,7 +239,7 @@ void map_memory(Ds &d) {
     px = d.c7.ptx;
     for (u32 p = 0; p < (1u << 20); p++) pt[p] = nullptr;
     for (u32 a = 0; a < 0x4000; a += 0x1000) pt[a >> 12] = d.bios7 + a;
-    for (u32 a = 0x02000000; a < 0x03000000; a += 0x1000) pt[a >> 12] = d.main_ram + (a & 0x3fffff);
+    for (u32 a = 0x02000000; a < 0x03000000; a += 0x1000) pt[a >> 12] = d.main_ram + (a & d.ram_mask);
     for (u32 a = 0x03000000; a < 0x03800000; a += 0x1000) {
         switch (d.wramcnt & 3) {
         case 0: pt[a >> 12] = d.wram7 + (a & 0xffff); break;
@@ -237,6 +250,7 @@ void map_memory(Ds &d) {
     }
     for (u32 a = 0x03800000; a < 0x04000000; a += 0x1000) pt[a >> 12] = d.wram7 + (a & 0xffff);
     vram_pages7(d);
+    if (d.dsi) dsi_map(d, d.c7);
     for (u32 p = 0; p < (1u << 20); p++) px[p] = pt[p];
 #ifdef DS_JIT
     jit_mapped(d, false);
@@ -302,6 +316,9 @@ static void fifo_send(Ds &d, Cpu &c, u32 v) {
     u16 &cnt = c.arm9 ? d.fifocnt9 : d.fifocnt7;
     if (!(cnt & 0x8000)) return;
     Fifo &snd = c.arm9 ? d.f9to7 : d.f7to9;
+#ifdef DS_IPCLOG
+    log("[fifo] frame %d ARM%d sends %08x: tag %x, %x\n", (int)d.frame, c.arm9 ? 9 : 7, v, v & 31, v >> 6);
+#endif
     const bool was_empty = snd.n == 0;
     if (!snd.push(v)) {
         cnt |= 0x4000;
@@ -348,17 +365,10 @@ static void div_run(Ds &d) {
 static void sqrt_run(Ds &d) {
     u64 v = d.sqrt_param;
     if (!(d.sqrtcnt & 1)) v &= 0xffffffff;
-    u64 r = 0, bit = 1ull << 62;
-    while (bit > v) bit >>= 2;
-    while (bit) {
-        if (v >= r + bit) {
-            v -= r + bit;
-            r = (r >> 1) + bit;
-        } else {
-            r >>= 1;
-        }
-        bit >>= 2;
-    }
+    // (the processor's own, at most one off for the largest: put right)
+    u64 r = std::min<u64>((u64)__builtin_sqrt((double)v), 0xffffffff);
+    while (r * r > v) r--;
+    while (r < 0xffffffff && (r + 1) * (r + 1) <= v) r++;
     d.sqrt_result = (u32)r;
 }
 
@@ -384,7 +394,7 @@ static u16 io_read16(Cpu &c, u32 a) {
     }
     case 0x006: return d.vcount;
     case 0x130: return d.keyinput;
-    case 0x136: return c.arm9 ? 0 : (u16)((d.extkeyin & ~0x40) | (d.touching ? 0 : 0x40));
+    case 0x136: return c.arm9 ? 0 : (u16)((d.extkeyin & ~0x40) | (d.touching || (d.dsi && !d.dsi->tsc_old) ? 0 : 0x40));
     case 0x138: return c.arm9 ? 0 : d.rtc;
     case 0x180: return c.arm9 ? d.ipcsync9 : d.ipcsync7;
     case 0x184: return fifocnt_read(d, c.arm9);
@@ -399,9 +409,9 @@ static u16 io_read16(Cpu &c, u32 a) {
     case 0x20a: return 0;
     case 0x134: return c.arm9 ? 0 : 0x8000;  // RCNT
     case 0x210: return (u16)c.ie;
-    case 0x212: return (u16)(c.ie >> 16);
+    case 0x212: return (u16)((c.ie & ~(d.dsi && !c.arm9 ? IE2_BIT : 0)) >> 16);
     case 0x214: return (u16)c.iflags;
-    case 0x216: return (u16)(c.iflags >> 16);
+    case 0x216: return (u16)((c.iflags & ~(d.dsi && !c.arm9 ? IE2_BIT : 0)) >> 16);
     case 0x240:
         if (!c.arm9) {  // VRAMSTAT and WRAMSTAT
             u16 v = 0;
@@ -434,6 +444,7 @@ static u16 io_read16(Cpu &c, u32 a) {
     }
     if (c.arm9) {
         if (o >= 0x2a0 && o < 0x2b0) {
+            if (d.div_due) d.div_due = false, div_run(d);
             const u64 v = o < 0x2a8 ? (u64)d.div_result : (u64)d.div_rem;
             return (u16)(v >> ((o & 6) * 8));
         }
@@ -441,6 +452,7 @@ static u16 io_read16(Cpu &c, u32 a) {
             const u64 v = o < 0x298 ? (u64)d.div_numer : (u64)d.div_denom;
             return (u16)(v >> ((o & 6) * 8));
         }
+        if (d.sqrt_due && (o == 0x2b4 || o == 0x2b6)) d.sqrt_due = false, sqrt_run(d);
         if (o == 0x2b4 || o == 0x2b6) return (u16)(d.sqrt_result >> ((o & 2) * 8));
         if (o >= 0x2b8 && o < 0x2c0) return (u16)(d.sqrt_param >> ((o & 6) * 8));
         if (o >= 0x320 && o < 0x700) return (u16)gpu3d_read(d, a, 2);
@@ -457,6 +469,7 @@ static u16 io_read16(Cpu &c, u32 a) {
         }
         if (o == 0x206 || o == 0x301) return 0;
     }
+    if (d.dsi && ((o >= 0x4000 && o < 0x5000) || (o >= 0x218 && o < 0x220))) return dsi_read16(c, a);
     told(d, "read", c, a, 0);
     return 0;
 }
@@ -528,11 +541,15 @@ static void io_write16(Cpu &c, u32 a, u16 v, u16 mask) {
     case 0x20a: return;
     case 0x134: return;
     case 0x210: c.ie = (c.ie & 0xffff0000) | merge((u16)c.ie); return;
-    case 0x212: c.ie = (c.ie & 0xffff) | (u32)merge((u16)(c.ie >> 16)) << 16; return;
+    case 0x212:
+        c.ie = (c.ie & 0xffff) | (u32)merge((u16)(c.ie >> 16)) << 16;
+        if (d.dsi && !c.arm9) dsi_irq_written(d);
+        return;
     case 0x214: c.iflags &= ~(u32)(v & mask); return;
     case 0x216:
         c.iflags &= ~((u32)(v & mask) << 16);
         if (c.arm9 && (v & mask & 0x20)) gpu3d_fifo_irq(d);  // (still less than half full: on again)
+        if (d.dsi && !c.arm9) dsi_irq_written(d);
         return;
     case 0x240: case 0x242: case 0x244: case 0x246: case 0x248: {
         if (!c.arm9) return;
@@ -545,14 +562,15 @@ static void io_write16(Cpu &c, u32 a, u16 v, u16 mask) {
                 if (d.wramcnt != (b & 3)) d.wramcnt = b & 3, wram_changed = true;
             } else if (d.vramcnt[r] != b) {
                 d.vramcnt[r] = b, vram_changed = true;
+                vram_stamp(d, r < 7 ? (int)r : (int)r - 1);
             }
         }
         if (wram_changed) map_memory(d);
         else if (vram_changed) remap_vram(d);
         return;
     }
-    case 0x280: d.divcnt = merge(d.divcnt) & 3; div_run(d); return;
-    case 0x2b0: d.sqrtcnt = merge(d.sqrtcnt) & 1; sqrt_run(d); return;
+    case 0x280: d.divcnt = merge(d.divcnt) & 3; d.div_due = true; return;
+    case 0x2b0: d.sqrtcnt = merge(d.sqrtcnt) & 1; d.sqrt_due = true; return;
     case 0x300:
         if (c.arm9) d.postflg9 = (d.postflg9 & 1) | (v & 3);
         else d.postflg7 |= v & 1;
@@ -590,7 +608,7 @@ static void io_write16(Cpu &c, u32 a, u16 v, u16 mask) {
         const int i = (o - 0x100) / 4;
         Timer &t = (c.arm9 ? d.tm9 : d.tm7)[i];
         if (o & 2) timer_write(c, i, merge(t.ctrl));
-        else t.reload = merge(t.reload);
+        else timers_catch_up(c), t.reload = merge(t.reload);
         return;
     }
     if (c.arm9) {
@@ -599,14 +617,14 @@ static void io_write16(Cpu &c, u32 a, u16 v, u16 mask) {
             const int sh = (o & 6) * 8;
             const u64 m64 = (u64)mask << sh;
             w = (s64)(((u64)w & ~m64) | (((u64)v << sh) & m64));
-            div_run(d);
+            d.div_due = true;
             return;
         }
         if (o >= 0x2b8 && o < 0x2c0) {
             const int sh = (o & 6) * 8;
             const u64 m64 = (u64)mask << sh;
             d.sqrt_param = (d.sqrt_param & ~m64) | (((u64)v << sh) & m64);
-            sqrt_run(d);
+            d.sqrt_due = true;
             return;
         }
         if (o >= 0x320 && o < 0x700) {
@@ -630,6 +648,7 @@ static void io_write16(Cpu &c, u32 a, u16 v, u16 mask) {
             return;
         }
     }
+    if (d.dsi && ((o >= 0x4000 && o < 0x5000) || (o >= 0x218 && o < 0x220))) return dsi_write16(c, a, v, mask);
     told(d, "write", c, a, v);
 }
 
@@ -656,6 +675,7 @@ extern u64 jit_io_touch;
 #ifdef DS_JIT
 #define JIT_CODE_WRITE(n) \
     if (u8 *jp = c.pt[a >> 12]) { \
+        if (!memcmp(jp + (a & 0xfff), &v, n)) return; /* (what is there already: a game that writes the same instruction again and again) */ \
         jit_write(c, a, n); \
         memcpy(jp + (a & 0xfff), &v, n); \
         return; \
@@ -691,6 +711,30 @@ u16 rd16_io(Cpu &c, u32 a) {
     if (unmapped_read(c, a)) return 0;
     return io_read16(c, a);
 }
+// the divider's and the square root's numbers and results, a word at a time as the games have them
+static u32 math_read32(Ds &d, u32 o) {
+    if (o < 0x2a0) return (u32)((u64)(o < 0x298 ? d.div_numer : d.div_denom) >> (o & 4) * 8);
+    if (o < 0x2b0) {
+        if (d.div_due) d.div_due = false, div_run(d);
+        return (u32)((u64)(o < 0x2a8 ? d.div_result : d.div_rem) >> (o & 4) * 8);
+    }
+    if (o >= 0x2b8) return (u32)(d.sqrt_param >> (o & 4) * 8);
+    if (o < 0x2b4) return d.sqrtcnt;
+    if (d.sqrt_due) d.sqrt_due = false, sqrt_run(d);
+    return d.sqrt_result;
+}
+static bool math_write32(Ds &d, u32 o, u32 v) {
+    const u32 sh = (o & 4) * 8;
+    const u64 m = 0xffffffffull << sh;
+    if (o < 0x2a0) {
+        s64 &w = o < 0x298 ? d.div_numer : d.div_denom;
+        w = (s64)(((u64)w & ~m) | (u64)v << sh), d.div_due = true;
+        return true;
+    }
+    if (o < 0x2b8) return false;
+    d.sqrt_param = (d.sqrt_param & ~m) | (u64)v << sh, d.sqrt_due = true;
+    return true;
+}
 u32 rd32_io(Cpu &c, u32 a) {
     VRAM_BACK(return rd32(c, a));
     IOC(0);
@@ -705,6 +749,8 @@ u32 rd32_io(Cpu &c, u32 a) {
     if (a == 0x04100000) return fifo_receive(d, c);
     if (a == 0x04100010) return cart_read_data(d, c);
     if (c.arm9 && o >= 0x320 && o < 0x700) return gpu3d_read(d, a, 4);
+    if (c.arm9 && o >= 0x290 && o < 0x2c0) return math_read32(d, o);
+    if (d.dsi && o >= 0x4000 && o < 0x5000) return dsi_read32(c, a);
     return io_read16(c, a) | (u32)io_read16(c, a + 2) << 16;
 }
 void wr8_io(Cpu &c, u32 a, u8 v) {
@@ -751,10 +797,12 @@ void wr32_io(Cpu &c, u32 a, u32 v) {
         gpu3d_write(d, a, v, 4);
         return;
     }
+    if (c.arm9 && o >= 0x290 && o < 0x2c0 && math_write32(d, o, v)) return;
     if (o == 0x1a4) {
         cart_write_romctrl(d, c, v);
         return;
     }
+    if (d.dsi && o >= 0x4000 && o < 0x5000 && dsi_write32(c, a, v)) return;
     io_write16(c, a, (u16)v, 0xffff);
     io_write16(c, a + 2, (u16)(v >> 16), 0xffff);
 }

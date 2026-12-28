@@ -1,6 +1,7 @@
 // The DS's sound through audout (as port/switch/audio_switch.cpp does for the 3DS): spu.cpp mixes stereo at 32728 Hz into a ring,
 // and a feeder thread resamples it to the console's 48 kHz and hands audout four buffers in turn.
 #include "audio.h"
+#include "../../switch/share_switch.h"
 
 #include <malloc.h>
 #include <stdio.h>
@@ -103,6 +104,7 @@ bool open() {
 }
 
 void push(const s16 *lr, int n) {
+    share::audio(lr, (size_t)n);  // (another console that asked for the sound)
     if (!started) return;
     u32 w = wr.load(std::memory_order_relaxed);
     const u32 r = rd.load(std::memory_order_acquire);

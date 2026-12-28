@@ -15,7 +15,7 @@ namespace
 	void writeGraphicsHandles(CmdBufWriter<false>& w, uint32_t stage, uint32_t id, DkResHandle const handles[], uint32_t numHandles)
 	{
 #if DK_GPU_AMPERE
-		w.reserve(4 + numHandles*GraphicsHandleWords);
+		w.reserve(5 + numHandles*GraphicsHandleWords);
 		w << Macro(SelectHandleConstbuf, stage, graphicsHandleCbufOffset(id)/4);
 #else
 		w.reserve(3 + numHandles*GraphicsHandleWords);

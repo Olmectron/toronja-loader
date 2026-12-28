@@ -5,8 +5,12 @@
 
 ## 1. The program
 
-Copy `toronja-loader.nro` to `/switch/toronja-loader/` on the Switch's card. There is one file for the Switch and another
-for the Switch 2.
+1. Download the zip of your console from the [releases](https://github.com/Olmectron/toronja-loader/releases): there is one for the Switch and another for the Switch 2.
+2. Copy its `switch` folder to the root of the console's card. The program ends up in `/switch/toronja-loader/toronja-loader.nro`.
+
+**To update**, do the same over the one before: games, saves and settings stay. The first start of each 3DS game after it can take a little longer, once.
+
+On a PC: [On Windows](Windows.md) (experimental).
 
 ## 2. Your games
 
@@ -16,13 +20,16 @@ Copy them to **`/3ds-nx/roms/`**. These are looked in too, three folders deep:
 |---|---|
 | `/3ds-nx/roms` | The usual one |
 | `/roms/3ds`, `/roms/n3ds`, `/3ds`, `/cias` | Used by other programs |
-| The ones in `/3ds-nx/folders.txt` | Yours: add one from the list with **−  Folders** (the card or a USB drive) |
+| The ones in `/3ds-nx/folders.txt` | Yours: add one from the list with **−  Files** (the card or a USB drive) |
 
 Files taken: `.3ds`, `.cci`, `.cxi` and `.cia`. A game's update and DLC are `.cia` files in any of those folders; they
 are matched to their game by themselves ([Updates and DLC](Updates-and-DLC.md)). The file's name doesn't matter.
 
-**DS games** are `.nds` files, in those same folders or in `/roms/nds`. They are in the same list, marked **DS**, and need
-nothing from your 3DS: [DS games](DS-games.md).
+**DS games** are `.nds` files, in those same folders or in `/roms/nds`, and so are the DSi's own. They are in the same list, marked **DS**, and need
+nothing from your 3DS, unless they are encrypted: [DS games](DS-games.md).
+
+**Game Boy, Color and Advance games** are `.gb`, `.gbc` and `.gba` files, in those same folders or in `/roms/gb`, `/roms/gbc` and
+`/roms/gba`: [Game Boy games](GBA-games.md).
 
 ## 3. Play
 
@@ -32,9 +39,12 @@ choose a game.
 | Button | In the list |
 |---|---|
 | A | Start the game |
-| X | Its options: update, DLC, mods, 16:9, installing |
-| Y | Look at the card again |
-| − | Folders: the card or a USB drive |
+| X | Its options: update, DLC, mods, installing, its icon, its picture, its folder |
+| Y | Settings: how the list looks, its colours, looking for games again |
+| ZL, ZR | [One console's games, or all](List-and-themes.md#one-consoles-games) |
+| Left stick pressed | Search by name |
+| Right stick pressed | [Another way to show the list](List-and-themes.md) |
+| − | Files: the card or a USB drive |
 | + | Leave |
 
 The first time, the game is prepared: seconds, up to about a minute for the largest ones on a Switch. Then a screen with
@@ -66,5 +76,8 @@ They are your console's own files: don't share them. More about each: [3DS syste
 ## Next
 
 - [What works](Features.md): every feature, and where saves, mods and cheats go.
-- [With the PC tool](PC-tool.md): layouts of your own, shaders made ahead, saves.
+- [Graphics options](Graphics.md), [Screen layouts](Screen-layouts.md) and [Controls](Controls.md): what the game's menu has.
+- [Playing with others](Multiplayer.md): between consoles, with no router or in the same network. [Several at one console](One-console.md) too.
+- [Saves](Saves.md): where they are, keeping a copy, bringing yours from elsewhere.
+- [With the PC tool](PC-tool.md): shaders made ahead, layouts with the mouse, saves.
 - [Problems](Problems.md): what each message means.

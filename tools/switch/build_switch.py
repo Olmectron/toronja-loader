@@ -171,7 +171,7 @@ RUNTIME_SKIP = {'frontend.cpp', 'main.cpp', 'host_sdl.cpp', 'watch.cpp'}
 # --universal: the NRO with no game inside, which loads a game's code from the card (port/switch/game_module.cpp, make_module.py). The
 # files that differ from a game's build, in objects of their own; everything else is shared with it
 UNIVERSAL = False
-UNIVERSAL_FILES = {'fs.cpp', 'kernel.cpp', 'service.cpp', 'frontend_switch.cpp', 'game_module.cpp', 'prepare_game.cpp', 'games_menu.cpp', 'home_switch.cpp', 'launch_switch.cpp', 'usb_switch.cpp', 'core.cpp', 'profile.cpp', 'ro.cpp', 'ro_none.cpp'}
+UNIVERSAL_FILES = {'fs.cpp', 'kernel.cpp', 'service.cpp', 'frontend_switch.cpp', 'game_module.cpp', 'prepare_game.cpp', 'games_menu.cpp', 'home_switch.cpp', 'fetch_switch.cpp', 'list_covers.cpp', 'launch_switch.cpp', 'usb_switch.cpp', 'core.cpp', 'profile.cpp', 'ro.cpp', 'ro_none.cpp'}
 
 
 def universal_file(path):
@@ -192,7 +192,7 @@ def renderer_id():
 def runtime_flags(game_name=None):
     """the runtime's compile line. Only frontend_switch.cpp takes the game's name: with it on every file, each game compiled the whole
     runtime again (250 files) instead of sharing it"""
-    return ([A64 + 'g++' + EXE] + ARCH + DEFS + INC + ['-std=gnu++20', '-O2', '-g0', '-w', '-ffunction-sections', '-fno-strict-aliasing',
+    return ([A64 + 'g++' + EXE] + ARCH + DEFS + INC + [f'-I{filters_folder()}', '-std=gnu++20', '-O2', '-g0', '-w', '-ffunction-sections', '-fno-strict-aliasing',
                                                        '-include', f'{PORT}/switch/shim.h'] +
             ([f'-DRECOMP_GAME_NAME="{game_name}"', f'-DRECOMP_START_VIEW={1 if START_VIEW == "icon" else 0}'] +
              # (only when not the default, so the frontend's object of a build without it stays as it was)
@@ -211,6 +211,14 @@ FAST_LOADS = 0
 # 1 that; 2 also a game of 60 whose rate drops, the missing frames made from the two around each (one frame later all the time);
 # 3 up to 120 frames a second, on a Switch 2 whose screen runs at 120 Hz
 FPS60 = 0
+def filters_folder():
+    """where the picture filters' texts are as a header (port/filters)"""
+    import filter_texts
+    folder = (os.environ.get('THREEDS_NX_WORK') or ROOT + '/build_switch').replace('\\', '/') + '/filters'
+    filter_texts.write(folder)
+    return folder
+
+
 # FSR 1 (AMD's) to enlarge the picture to the console's, until the player chooses (--fsr): 0 off, 1 on, 2 on and sharper, 3 the lighter one
 FSR = 0
 
@@ -317,6 +325,7 @@ def compile_one(src, obj, cmd, not_deps=()):
     from): a header written again as it was (the runtime's cpu.h, 2026-12-06, an edit undone) had every game compiled again, the
     largest for 42 minutes, eight games for three hours."""
     dep, key, sums = obj[:-2] + '.d', obj + '.cmd', obj + '.sums'
+    cmd = cmd[:1] + [f'-ffile-prefix-map={ROOT}/='] + cmd[1:]  # (the messages that name a source file: not where it is on this PC)
     if src.endswith('.s'):  # assembly from the recompiler's AArch64 backend (RECOMP_A64): as writes the .d itself
         full = cmd + ['-Wa,--MD,' + dep, '-c', src, '-o', obj]
     else:
@@ -511,6 +520,7 @@ def build_runtime(name, jobs):
 
 
 DK_OWN = ('nx_banner_dk_open', 'nx_banner_dk_model', 'nx_banner_dk_frame', 'nx_banner_dk_close')  # banner_dk.cpp's, called by launch_switch.cpp
+DK_COMPILER = ('uam_compile_mem',)  # dkgl.cpp's: the DS's presenter compiles the player's filters with it (present_dk.cpp, a weak reference)
 
 
 def one_nro_objects(objs, jobs):
@@ -566,6 +576,10 @@ def one_nro_objects(objs, jobs):
     gl_syms, dk_syms = exported(gl_obj), exported(dk_gl)
     if set(gl_syms) != set(dk_syms):
         sys.exit('the two builds of gl_backend.cpp export different symbols: ' + ' '.join(sorted(set(gl_syms) ^ set(dk_syms))[:10]))
+    # The headers' inline variables (runtime/trace.h's switch, output_size.h's display size): one of each for the whole NRO. Made local with
+    # the rest, the deko3d half had its own, and what it marked in the trace went nowhere: no shader, no wait for the GPU in any late frame.
+    inline = sorted({p[2] for o in dk_objs[:len(names)] for p in map(str.split, run([A64 + 'nm' + EXE, '-g', '--defined-only', o]).splitlines())
+                     if len(p) == 3 and p[1] == 'V' and p[2].startswith('_ZN') and not p[2].startswith('_ZNSt')})
     funcs = sorted(n for n, t in gl_syms.items() if t in 'Tt')
     data = sorted(n for n, t in gl_syms.items() if t not in 'Tt')
     # nothing but gl_backend.cpp may call OpenGL or EGL itself: in the NRO with both, such a call would always reach Mesa's
@@ -578,7 +592,7 @@ def one_nro_objects(objs, jobs):
                 sys.exit(f'{os.path.basename(o)} calls {n} itself: the NRO with both renderers needs every OpenGL call in gl_backend.cpp')
     newest = max(os.path.getmtime(o) for o in dk_objs + [gl_obj])
     part, gl_new, thunks_s, thunks_o = f'{one}/dk_part.o', f'{one}/gl_backend_gl.o', f'{one}/renderer_thunks.S', f'{one}/renderer_thunks.o'
-    key = stamp(dk_objs + [gl_obj] + funcs + data + list(own))
+    key = stamp(dk_objs + [gl_obj] + funcs + data + inline + list(own + DK_COMPILER))
     if not (os.path.exists(thunks_o) and os.path.exists(thunks_o + '.cmd') and open(thunks_o + '.cmd').read() == key
             and os.path.getmtime(thunks_o) >= newest):
         if os.path.exists(thunks_o + '.cmd'):
@@ -591,7 +605,7 @@ def one_nro_objects(objs, jobs):
         with open(f'{one}/dk_rename.txt', 'w', newline='\n') as f:
             f.write(''.join(f'{n} __dk_{n}\n' for n in funcs))
         with open(f'{one}/dk_keep.txt', 'w', newline='\n') as f:
-            f.write(''.join(f'__dk_{n}\n' for n in funcs) + ''.join(f'{n}\n' for n in data) + ''.join(f'{n}\n' for n in own))
+            f.write(''.join(f'__dk_{n}\n' for n in funcs) + ''.join(f'{n}\n' for n in data + inline) + ''.join(f'{n}\n' for n in own + DK_COMPILER))
         with open(f'{one}/gl_rename.txt', 'w', newline='\n') as f:
             f.write(''.join(f'{n} __gl_{n}\n' for n in funcs))
         oc = A64 + 'objcopy' + EXE
@@ -608,7 +622,7 @@ def one_nro_objects(objs, jobs):
         open(thunks_s, 'w', newline='\n').write('\n'.join(lines) + '\n')
         run([A64 + 'gcc' + EXE] + ARCH + ['-c', thunks_s, '-o', thunks_o])
         open(thunks_o + '.cmd', 'w').write(key)
-    print(f'{"drako3d" if TARGET == "switch2" else "deko3d"} renderer added: {len(funcs)} functions through thunks, {len(data)} variables shared', flush=True)
+    print(f'{"drako3d" if TARGET == "switch2" else "deko3d"} renderer added: {len(funcs)} functions through thunks, {len(data) + len(inline)} variables shared', flush=True)
     return [gl_new if o == gl_obj else o for o in objs] + [part, thunks_o]
 
 
@@ -617,30 +631,57 @@ def ds_part(jobs):
     and its sound), linked into one object (ld -r) where everything but ds_play is made local. port/switch/frontend_switch.cpp calls that
     when the file chosen is a DS game's, before anything of the 3DS's runtime starts; nothing of either side can be taken for the other's,
     not even the C++ templates or the GPU library both have."""
-    import build_ds as ds
+    import build_ds as ds, filter_texts
     base, work = f'{PORT}/ds', f'{WORK}/ds'
     os.makedirs(work, exist_ok=True)
     ds.TARGET = TARGET
     inc = ['-DDS_DRAKO', f'-I{ROOT}/third_party/drako3d/compat', f'-I{ROOT}/third_party/drako3d/include'] if TARGET == 'switch2' else []
     system = [a for d in ([f'{DKP}/portlibs/switch2/include'] if TARGET == 'switch2' else []) + [f'{LIBNX}/include'] for a in ('-isystem', d)]
     flags = ARCH + ['-D__SWITCH__'] + (['-D__SWITCH2__'] if TARGET == 'switch2' else []) + inc + system + [
-        '-O2', '-g0', '-w', '-ffunction-sections', '-fno-strict-aliasing']
-    srcs = sorted(glob.glob(f'{base}/*.cpp')) + [f'{base}/switch/{f}.cpp' for f in ('main', 'present_dk', 'audio', 'overlay')]
+        '-O2', '-g0', '-w', '-ffunction-sections', '-fno-strict-aliasing', f'-I{work}']
+    filter_texts.write(work)
+    srcs = sorted(glob.glob(f'{base}/*.cpp')) + [f'{base}/switch/{f}.cpp' for f in ('main', 'present_dk', 'audio', 'overlay')] + [f'{PORT}/switch/picture.cpp']
     cxx = [A64 + 'g++' + EXE, '-std=gnu++17'] + flags + ['-DDS_UNIVERSAL', '-DDS_JIT', '-DDS_LIBRARY']
     items = [(s.replace('\\', '/'), f'{work}/' + os.path.relpath(s, base).replace('\\', '_').replace('/', '_') + '.o', cxx) for s in srcs]
+    items += [(s.replace('\\', '/'), f'{work}/' + os.path.basename(s) + '_2.o', cxx + ds.SECOND) for s in sorted(glob.glob(f'{base}/*.cpp'))]
     items.append((ds.shaders(work), f'{work}/ds_shaders.c.o', [A64 + 'gcc' + EXE, '-std=gnu11'] + flags))
-    libs = [f'-L{LIBNX}/lib', '-ldeko3d']
+    return apart(work, 'ds', items, jobs)
+
+
+def gba_part(jobs):
+    """The same for the Game Boy, Color and Advance: port/gba whole, where everything but gba_play and what opening.h has is made local"""
+    import build_ds as ds, filter_texts, gba_files
+    work = f'{WORK}/gba'
+    os.makedirs(work, exist_ok=True)
+    ds.TARGET = TARGET
+    inc = ['-DGBX_DRAKO', f'-I{ROOT}/third_party/drako3d/compat', f'-I{ROOT}/third_party/drako3d/include'] if TARGET == 'switch2' else []
+    system = [a for d in ([f'{DKP}/portlibs/switch2/include'] if TARGET == 'switch2' else []) + [f'{LIBNX}/include'] for a in ('-isystem', d)]
+    flags = ARCH + ['-D__SWITCH__'] + (['-D__SWITCH2__'] if TARGET == 'switch2' else []) + inc + system + [
+        '-O2', '-g0', '-w', '-ffunction-sections', '-fno-strict-aliasing', f'-I{work}']
+    filter_texts.write(work)
+    items = [(s, f'{work}/' + os.path.relpath(s, PORT).replace('\\', '_').replace('/', '_') + '.o', [A64 + 'g++' + EXE, '-std=gnu++20'] + flags + own)
+             for s, own in gba_files.sources()]
+    items.append((gba_files.shaders(work), f'{work}/gbx_shaders.c.o', [A64 + 'gcc' + EXE, '-std=gnu11'] + flags))
+    return apart(work, 'gba', items, jobs, ['gba_opening', 'gba_archive'])
+
+
+def apart(work, name, items, jobs, more=()):
+    """These sources and a copy of the GPU's library of their own as one object, <name>_part.o, where everything but <name>_play (and `more`) is
+    local"""
+    # (third_party's, never devkitPro's libdeko3d.a: that one writes a texture 8 rows tall, a text box's border, where the GPU doesn't read it.
+    # The 3DS's own objects of it, used again)
     if TARGET == 'switch2':
-        items += drako3d_items(f'{WORK}/{"drako3d" if BACKEND == "drako3d" else "dk/drako3d"}')  # (the 3DS's own objects of it, used twice)
-        libs = []
-    compile_all(items, jobs, 'DS')
-    objs, part = [o for _, o, _ in items], f'{work}/ds_part.o'
-    key = stamp(objs + libs)
+        items = items + drako3d_items(f'{WORK}/{"drako3d" if BACKEND == "drako3d" else "dk/drako3d"}')
+    else:
+        items = items + deko3d_items(f'{WORK}/{"deko3d" if BACKEND == "deko3d" else "dk/deko3d"}')
+    compile_all(items, jobs, name.upper())
+    objs, part = [o for _, o, _ in items], f'{work}/{name}_part.o'
+    key = stamp(objs + list(more))
     if not (os.path.exists(part) and os.path.exists(part + '.cmd') and open(part + '.cmd').read() == key
             and os.path.getmtime(part) >= max(os.path.getmtime(o) for o in objs)):
         open(f'{work}/objs.rsp', 'w', newline='\n').write('\n'.join('"' + o + '"' for o in objs))
-        for cmd in ([A64 + 'ld' + EXE, '-r', '--force-group-allocation', '-o', f'{work}/ds_whole.o', f'@{work}/objs.rsp'] + libs,
-                    [A64 + 'objcopy' + EXE, '--keep-global-symbol=ds_play', f'{work}/ds_whole.o', part]):
+        for cmd in ([A64 + 'ld' + EXE, '-r', '--force-group-allocation', '-o', f'{work}/{name}_whole.o', f'@{work}/objs.rsp'],
+                    [A64 + 'objcopy' + EXE] + [f'--keep-global-symbol={s}' for s in (f'{name}_play', *more)] + [f'{work}/{name}_whole.o', part]):
             r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
             if r.returncode:
                 sys.exit(f'{os.path.basename(cmd[0])} failed:\n' + r.stdout[-3000:])
@@ -759,7 +800,7 @@ def link(name, objs):
     rsp = f'{out}/link.rsp'
     aac = ['-lavcodec', '-lavutil'] if any(o.endswith('aac_ffmpeg.cpp.o') for o in objs) else []
     # (port/switch/leave_switch.cpp: the calls a thread waits in, so the program can end them all and give the process back)
-    wraps = [f'-Wl,--wrap={f}' for f in ('threadCreate', 'threadClose', 'condvarWaitTimeout', 'svcSleepThread', 'svcWaitSynchronization', '__nx_exit')]
+    wraps = [f'-Wl,--wrap={f}' for f in ('threadCreate', 'threadClose', 'condvarWaitTimeout', 'svcSleepThread', 'svcWaitSynchronization', '__nx_exit', 'viOpenDisplay')]
     cmd = [A64 + 'g++' + EXE, f'-specs={LIBNX}/switch.specs', '-g0'] + ARCH + wraps + ['-Wl,--gc-sections', f'@{rsp}'] + LIBDIRS + GL_LIBS + aac + (['-lz'] if UNIVERSAL else []) + (['-lkaihen'] if TARGET == 'switch2' else []) + [
                                                                            '-lnx', '-lm',
                                                                            f'-Wl,-Map,{out}/{name}.map', '-o', elf]
@@ -1233,9 +1274,9 @@ def build_universal(jobs):
         objs = build_runtime(name, jobs)
         if ONE:
             objs = one_nro_objects(objs, jobs)
-        objs.append(ds_part(jobs))
+        objs += [ds_part(jobs), gba_part(jobs)]
     step_done('runtime compiled')
-    make_nro(name, link(name, objs), 'Toronja Loader', ROOT + '/tools/direct/icon.jpg', '0.3.1')
+    make_nro(name, link(name, objs), 'Toronja Loader', ROOT + '/tools/direct/icon.jpg', '0.4.5')
     step_done('linked, the NRO made')
 
 

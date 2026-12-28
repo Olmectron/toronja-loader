@@ -17,6 +17,13 @@ if find 0:/luma/payloads/GodMode9.firm NULL
     cp -w -n -o 0:/luma/payloads/GodMode9.firm $[OUT]/GodMode9.firm
 end
 
+# what opens a DSi game's program, and a DS card's: the other boot ROM, or the memory it leaves it in
+if find M:/boot11.bin NULL
+    cp -w -n -o M:/boot11.bin $[OUT]/boot11.bin
+else
+    cp -w -n -o M:/itcm.mem $[OUT]/itcm.mem
+end
+
 # the 3DS's own files that some games ask it for: its font, the Mii data, the bad-word list
 mkdir 0:/3ds-nx/system_archives
 cp -w -n -o 1:/title/0004009b 0:/3ds-nx/system_archives/0004009b

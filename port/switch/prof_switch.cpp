@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -16,6 +17,7 @@
 #include <vector>
 
 #include "rt.h"
+#include "trace.h"
 
 extern "C" void prof_anchor() {}
 
@@ -55,6 +57,51 @@ void report() {
     }
 }
 
+// switch.txt's profile = 2, with the detailed log: where the game's code was during each slow frame (trace.h's report), by the game's own
+// addresses: every sample that lay in the game's module, the last 16384. And where the GPU thread was: its place and caller, from prof_anchor
+struct Sample {
+    u64 at, pc, caller;  // (caller: the GPU thread's; the game's 0)
+};
+std::vector<Sample> ring;
+u32 ring_at;
+std::vector<std::pair<u64, u32>> places;  // the module's functions by host address, with the game's
+u32 guest_place(u64 pc) {
+    if (places.empty()) {
+        u32 count;
+        const GuestEntry *t = guest_table(count);
+        for (u32 i = 0; i < count; i++) places.push_back({(u64)t[i].fn, function_start(t[i].addr)});
+        std::sort(places.begin(), places.end());
+    }
+    auto it = std::upper_bound(places.begin(), places.end(), std::make_pair(pc, 0xffffffffu));
+    return it == places.begin() || pc - (it - 1)->first > 0x40000 ? 0 : (it - 1)->second;
+}
+void frame(u64 from, u64 to) {
+    std::lock_guard<std::mutex> lk(m);
+    std::unordered_map<u32, u32> n;
+    u32 all = 0;
+    for (const Sample &s : ring)
+        if (s.at >= from && s.at <= to && !s.caller)
+            if (const u32 g = guest_place(s.pc)) n[g]++, all++;
+    std::vector<std::pair<u32, u32>> v(n.begin(), n.end());
+    std::sort(v.begin(), v.end(), [](auto &a, auto &b) { return a.second > b.second; });
+    std::string line;
+    char one[32];
+    for (size_t i = 0; i < v.size() && i < 24; i++) snprintf(one, sizeof one, " %08x:%u", v[i].first, v[i].second), line += one;
+    LOG("[frame]  the game's code, %u samples:%s\n", all, line.c_str());
+    std::map<std::pair<u64, u64>, u32> gn;
+    all = 0;
+    for (const Sample &s : ring)
+        if (s.at >= from && s.at <= to && s.caller) gn[{s.pc & ~0xfull, s.caller & ~3ull}]++, all++;
+    std::vector<std::pair<std::pair<u64, u64>, u32>> g(gn.begin(), gn.end());
+    std::sort(g.begin(), g.end(), [](auto &a, auto &b) { return a.second > b.second; });
+    line.clear();
+    char two[64];
+    const u64 anchor = (u64)&prof_anchor;
+    for (size_t i = 0; i < g.size() && i < 60; i++)
+        snprintf(two, sizeof two, " %llx<%llx:%u", (unsigned long long)(g[i].first.first - anchor), (unsigned long long)(g[i].first.second - anchor), g[i].second), line += two;
+    for (size_t at = 0; at < line.size(); at += 900) LOG("[frame]  the GPU thread, %u samples:%s\n", all, line.substr(at, 900).c_str());
+}
+
 void sample_loop() {
     u64 last_report = armGetSystemTick();
     while (running) {
@@ -78,6 +125,8 @@ void sample_loop() {
                     continue;
                 }
                 // (a sample in a 16-byte bucket: four instructions in one count)
+                if (!ring.empty() && t.name == "guest") ring[ring_at++ % ring.size()] = {trace::now(), ctx.pc.x, 0};
+                if (!ring.empty() && t.name == "gpu") ring[ring_at++ % ring.size()] = {trace::now(), ctx.pc.x, ctx.lr | 1};
                 t.pcs[ctx.pc.x & ~0xfull]++;
                 t.callers[ctx.lr & ~0xfull]++;
                 t.samples++;
@@ -96,6 +145,10 @@ void register_current(const char *name) {
     targets.push_back({threadGetCurHandle(), name});
 }
 
+void in_frames() {
+    ring.resize(16384);
+    trace::samples = frame;
+}
 void start() {
     if (running) return;
     running = true;

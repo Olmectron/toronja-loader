@@ -243,6 +243,14 @@ bool HomeKeys::load(const std::string &path) {
 }
 
 u64 home_id(u64 game) { return 0x01FF3D0000000000ull | (game >> 8 & 0xFFFFFF) << 16 | 0xE000; }  // (the PC tool's end in 0000 to C000: both can be there)
+u64 home_file_id(const std::string &path) {
+    std::string p = path.substr(std::min(path.find('/'), path.size()));
+    for (char &c : p) c = (char)tolower((u8)c);  // (the card doesn't tell capitals apart)
+    const Hash h = sha256(p.data(), p.size());
+    return 0x01FF3E0000000000ull | (u64)h.b[0] << 32 | (u64)h.b[1] << 24 | (u64)h.b[2] << 16 | (h.b[3] & 0xE0) << 8;
+}
+u64 home_wireless(u64 id) { return id >> 40 == 0x01FF3E ? 0x01FF3E0000000000ull : id; }
+bool is_home_id(u64 id) { return id >> 40 == 0x01FF3E || (id >> 40 == 0x01FF3D && (id & 0xFFFF) == 0xE000); }
 
 bool make_package(const Icon &icon, const HomeKeys &keys, Package &out, std::string &why) {
     if (icon.nro.size() >= 512 || icon.args.size() >= 1024) return why = "the NRO's path is too long", false;
@@ -260,12 +268,13 @@ bool make_package(const Icon &icon, const HomeKeys &keys, Package &out, std::str
     // its name, its picture, and what the console asks of any title
     Bytes nacp(0x4000);
     for (int lang = 0; lang < 16; lang++) text(&nacp[0x300 * lang], 0x200, icon.name), text(&nacp[0x300 * lang + 0x200], 0x100, icon.author);
-    nacp[0x3025] = 1, w32(&nacp[0x302C], 0xBFF), nacp[0x3036] = 1;  // (who plays is asked; the languages; the warning before closing)
+    // (Who plays isn't asked and no room is taken for saves: the games' are on the card. Until 2026-12-26 both were, and an icon didn't
+    // open on a console with less than 64 MB free)
+    w32(&nacp[0x302C], 0xBFF), nacp[0x3036] = 1;  // (the languages; the warning before closing)
     const u8 ages[16] = {12, 255, 255, 10, 255, 12, 12, 12, 12, 12, 13, 13, 255, 255, 255, 255};
     memcpy(&nacp[0x3040], ages, 16), memset(&nacp[0x3050], 0xFF, 16), memcpy(&nacp[0x3060], "1.0.0", 5);
     w64(&nacp[0x3038], icon.id), w64(&nacp[0x3070], icon.id + 0x1000), w64(&nacp[0x3078], icon.id);
-    w64(&nacp[0x3080], 0x3E00000), w64(&nacp[0x3088], 0x180000);
-    for (int k = 0; k < 8; k++) w64(&nacp[0x30B0 + 8 * k], icon.id);
+    for (int k = 0; k < 8; k++) w64(&nacp[0x30B0 + 8 * k], icon.wireless);
     nacp[0x30F0] = 2;
     out.contents.push_back(content(3, icon.id, romfs_section({{"control.nacp", &nacp}, {"icon_AmericanEnglish.dat", &icon.picture}}), keys));
 

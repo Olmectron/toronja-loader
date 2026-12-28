@@ -201,6 +201,28 @@ bool Ncch::exefs(const char *name, Bytes &to, std::string &why) const {
     return true;
 }
 
+// Whether its code is a Game Boy Advance's cartridge: what that console looks at before it starts one
+static bool gba_code(const Ncch &n) {
+    u8 e[0xA0], b[0xC0], sum = 0x19;
+    if (!n.exefs_size || !n.src->read(n.exefs_at, e, sizeof e)) return false;
+    for (int k = 0; k < 10; k++) {
+        if (memcmp(e + k * 16, ".code\0\0\0", 8)) continue;
+        if (!n.src->read(n.exefs_at + 0x200 + r32(e + k * 16 + 8), b, sizeof b)) return false;
+        for (int i = 0xA0; i < 0xBE; i++) sum = (u8)(sum + b[i]);
+        return b[3] == 0xEA && b[0xB2] == 0x96 && !sum;
+    }
+    return false;
+}
+
+u32 crc16(const u8 *p, size_t n) {
+    u32 c = 0xFFFF;
+    while (n--) {
+        c ^= *p++;
+        for (int k = 0; k < 8; k++) c = c >> 1 ^ (c & 1 ? 0xA001 : 0);
+    }
+    return c;
+}
+
 bool Dump::open(const std::string &p, const Keys *keys, std::string &why) {
     *this = {};
     path = p;
@@ -268,7 +290,16 @@ bool Dump::open(const std::string &p, const Keys *keys, std::string &why) {
     case 0x00040002: kind = Kind::demo; break;
     case 0x0004000E: kind = Kind::update; break;
     case 0x0004008C: kind = Kind::dlc; break;
+    case 0x00048004: kind = Kind::game, inside = Inside::dsi; break;
     default: kind = Kind::other;
+    }
+    if (inside == Inside::dsi) {
+        const SourcePtr s = cia ? raw(first_content(), keys, why) : nullptr;
+        encrypted = true;  // (never played from its .cia)
+        u8 b[0x170];
+        if (!s) return needs_keys = cia, false;
+        if (!s->read(0, b, sizeof b) || crc16(b, 0x15E) != (b[0x15E] | b[0x15F] << 8)) return why = "it fails its check: damaged, or encrypted with other keys", false;
+        return true;
     }
     Ncch n;
     if (!program(keys, n, why)) {
@@ -276,6 +307,7 @@ bool Dump::open(const std::string &p, const Keys *keys, std::string &why) {
         return false;
     }
     encrypted = n.encrypted || !n.place;
+    if (kind == Kind::game && !n.product.rfind("CTR-N-", 0) && gba_code(n)) inside = Inside::gba;
     return true;
 }
 
@@ -312,12 +344,12 @@ bool Dump::content(size_t n, const Keys *keys, Ncch &o, std::string &why) const 
     return ok;
 }
 
-bool Dump::program(const Keys *keys, Ncch &o, std::string &why) const {
+size_t Dump::first_content() const {
     size_t n = 0;
-    if (cia)
-        while (n < contents.size() && !contents[n].present) n++;
-    return content(n, keys, o, why);
+    while (cia && n < contents.size() && !contents[n].present) n++;
+    return n;
 }
+bool Dump::program(const Keys *keys, Ncch &o, std::string &why) const { return content(first_content(), keys, o, why); }
 
 bool unpack_code(const Bytes &in, Bytes &out) {  // LZ77 from the end backwards. False if it runs out of its bounds
     if (in.size() < 8) return false;

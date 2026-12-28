@@ -8,6 +8,7 @@
 #include "../gpu_iface.h"
 #include "../loader.h"
 #include "../service.h"
+#include "../trace.h"
 #include "services.h"
 
 namespace kernel {
@@ -42,7 +43,10 @@ static void signal_irq(Irq id) {
     run_when_quiescent([id] { signal_irq_now(id); });
 }
 
+static u32 irqs_given[8];
 static void signal_irq_now(Irq id) {
+    trace::mark(trace::IRQ, id);
+    irqs_given[id & 7]++;
     u32 base = shm_base();
     if (!base) return;
     bool pdc = id == PDC0 || id == PDC1;
@@ -134,7 +138,9 @@ FramebufferInfo gsp_framebuffer(int screen) {
 
 // game T gives up on the GPU after half a second (nngxSetTimeout, called once at start-up) and goes on to its next command list while
 // the last one is still running, which leaves both stuck for good, frozen on whatever was on screen. A 3DS never takes that long; a busy moment
-// here can. With the timeout at zero the game just waits. game L does the same after 5 seconds, as does game M5; game M4 has the code too.
+// here can. With a timeout that never ends the game just waits. game L does the same after 5 seconds, as does game M5; game M4 has the code too.
+// Never zero, though that means "no timeout" to the SDK: its wait reads the timeout twice, once to see that there is one and once to compare, and a
+// zero that comes in between ends the wait at once. A game that sets its timeout on every frame came to that now and then, and froze.
 // The timeout's place is found in whatever code is loaded (an update's too), so every game with nngxSetTimeout gets this: on the nine it finds
 // exactly the four addresses that were listed here by hand.
 static void no_gpu_timeout() {
@@ -148,11 +154,33 @@ static void no_gpu_timeout() {
             while (i < 5 && r32(a + i * 4) == code[i]) i++;
             if (i == 5) state = r32(a + 20);
         }
-        if (state) LOG("[gsp] nngxSetTimeout keeps its timeout at %08x: kept at zero\n", state + 0x178);
+        if (state) LOG("[gsp] nngxSetTimeout keeps its timeout at %08x: kept from running out\n", state + 0x178);
     }
-    if (!state) return;
-    w32(state + 0x178, 0);
-    w32(state + 0x17c, 0);
+    if (!state || !(r32(state + 0x178) | r32(state + 0x17c))) return;
+    w32(state + 0x17c, 0x7FFFFFFF);  // (the high word first: at no moment is it shorter than what the game set)
+    w32(state + 0x178, 0xFFFFFFFF);
+}
+
+// Whether a VBlank now would find a game that makes a frame at each of them with this one not done yet (frontend: it waits a little for
+// it). A game at 30 has nothing new at every other VBlank and is left alone: it is one of 60 for a second after two in a row that had it.
+static int makes_60;  // (the host's thread that gives the VBlanks)
+static bool had_picture;
+int gsp_pace() { return !makes_60 ? 0 : had_picture ? 1 : 2; }
+static bool new_picture() {  // (kernel lock held) the top screen's
+    const u32 base = shm_base();
+    if (base && r8(base + 0x200 + gsp.rights_thread * 0x80 + 1)) return true;
+    std::lock_guard<std::mutex> lk(fb_mutex);
+    return swapped & 1;
+}
+bool gsp_frame_late(bool *works) {
+    if (!makes_60) return false;
+    {
+        std::lock_guard<std::mutex> lk(gsp.qm);
+        *works = gsp.busy > 0;
+    }
+    Lock lk(kmutex);
+    *works |= !guest_idle();
+    return !new_picture();
 }
 
 void gsp_frame_boundary();
@@ -166,6 +194,9 @@ void gsp_vblank() {
     {
         std::lock_guard<std::mutex> fl(fb_mutex);
         for (int s = 0; s < 2; s++) swap_count[s] += swapped >> s & 1;
+        static bool before;
+        const bool now = swapped & 1;
+        makes_60 = now && before ? 60 : std::max(makes_60 - 1, 0), before = had_picture = now;
         swapped = 0;
     }
     signal_irq(PDC0);
@@ -228,6 +259,9 @@ void gsp_frame_boundary() {
 }
 
 volatile bool gx_hold;
+// (the frontend) the GPU's thread has something else to do between two commands: the screens' picture, at a VBlank. It waited until the game had
+// no command left, and came later the busier the game was: as much later as those took (2026-12-28)
+std::atomic<bool> gx_break{false};
 
 // One eye. A game may draw the top screen twice a frame, once for each eye, and send each to its own LCD buffer, even with the 3D
 // slider at 0, where both passes are the same picture (one racing game: 230 draws twice, 30 frames a second on a Switch 1 where one
@@ -352,7 +386,7 @@ void gsp_process_gx() {
         {
             std::lock_guard<std::mutex> lk(gsp.qm);
             // a busy game keeps this queue from ever emptying, and the system won't wait long for the GPU thread to let go of GX2
-            if (gsp.queue.empty() || gx_hold) return;
+            if (gsp.queue.empty() || gx_hold || gx_break) return;
             c = gsp.queue.front();
             gsp.queue.pop_front();
         }
@@ -498,6 +532,7 @@ void gsp_process_gx() {
             LOG("[gsp] unknown GX command %08x\n", c[0]);
         }
         const u64 k1 = real_ns();
+        if (trace::on.load(std::memory_order_relaxed)) trace::add(trace::GX, c[0] == 0xFF ? 6 : c[0] == 0xFE ? 7 : c[0] & 7, 0, k0, k1);
         kind_ns[kind] += k1 - k0, kind_n[kind]++;
         if (cur_frame >= told_frame + 600 && rt_log_level() >= LOG_DETAILED) {
             LOG("[gsp] GPU thread, since the last such line (ms, and how many): lists %llu (%u), of that in draws %llu; fills %llu (%u); "
@@ -516,7 +551,11 @@ void gsp_process_gx() {
             u64 t0, *sum;
             ~After() { *sum += real_ns() - t0; }
         } after_timer{k1, &after_ns};
-        Lock lk(kmutex);
+        Lock lk(kmutex, std::defer_lock);
+        {
+            trace::Timer waited(trace::LOCK);
+            lk.lock();
+        }
         if ((c[0] & 0xFF) == 0x04) {
             // Texture copies complete late: game M1 hangs after the title screen otherwise
             // (the same workaround as Citra's delay_texture_copy_completion).
@@ -676,6 +715,23 @@ struct GspGpu : Service {
         frontend_wake();
     }
 };
+
+// (kernel lock held) for a game that stands still: what is between it and the GPU
+void gsp_describe() {
+    const u32 base = shm_base();
+    if (!base) return;
+    const u32 irqs = r32(base + gsp.rights_thread * 0x40), cmds = r32(base + 0x800 + gsp.rights_thread * 0x200);
+    std::lock_guard<std::mutex> lk(gsp.qm);
+    LOG("[gsp] interrupts the game hasn't taken %u (from %u, lost %u, flags %u); its commands not sent %u (state %u, stop %u); for the GPU's thread %zu, "
+        "not done %d%s%s\n",
+        irqs >> 8 & 0xff, irqs & 0xff, irqs >> 16 & 0xff, irqs >> 24, cmds >> 8 & 0xff, cmds >> 16 & 0xff, cmds >> 24, gsp.queue.size(), gsp.busy,
+        gx_hold ? ", held" : "", gx_break ? ", a picture first" : "");
+    static u32 last[4];
+    u32 now[4] = {irqs_given[P3D], irqs_given[PPF], irqs_given[PSC0] + irqs_given[PSC1], irqs_given[DMA]};
+    LOG("[gsp] interrupts given since the last such line: lists %u, transfers %u, fills %u, copies of memory %u\n", now[0] - last[0], now[1] - last[1],
+        now[2] - last[2], now[3] - last[3]);
+    memcpy(last, now, sizeof last);
+}
 
 void register_gsp() {
     register_service(std::make_shared<GspGpu>("gsp::Gpu"));

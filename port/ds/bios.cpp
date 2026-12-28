@@ -1,6 +1,6 @@
 // The BIOS: none of Nintendo's code. The exception vectors are a few instructions of our own (an interrupt saves the registers and
 // calls the game's handler, as the BIOS does), and the BIOS's calls (SWI) are done here in C.
-#include "ds.h"
+#include "dsi.h"
 
 #include <math.h>
 
@@ -244,14 +244,19 @@ bool bios_swi(Cpu &c, u32 n) {
     case 0x05: {  // IntrWait, VBlankIntrWait
         if (n == 5) r[0] = 1, r[1] = 1;
         const u32 ca = check_addr(c);
+        const bool more = c.ds->dsi && !c.arm9;  // (a DSi's ARM7: the new interrupts too, in r2)
+        constexpr u32 ca2 = 0x0380ffc0;
+        if (n == 5 && more) r[2] = 0;
         if (!c.intrwait) {
             c.intrwait = true;
             c.ime = 1;
             if (r[0]) wr32(c, ca, rd32(c, ca) & ~r[1]);
+            if (r[0] && more) wr32(c, ca2, rd32(c, ca2) & ~r[2]);
         }
-        const u32 chk = rd32(c, ca);
-        if (chk & r[1]) {
+        const u32 chk = rd32(c, ca), chk2 = more ? rd32(c, ca2) : 0;
+        if ((chk & r[1]) || (chk2 & r[2])) {
             wr32(c, ca, chk & ~r[1]);
+            if (more) wr32(c, ca2, chk2 & ~r[2]);
             c.intrwait = false;
             return true;
         }
@@ -337,12 +342,15 @@ bool bios_swi(Cpu &c, u32 n) {
         return true;
     }
     case 0x1a: r[0] = sine_table(r[0]); return true;    // GetSineTable
-    case 0x1b: r[0] = pitch_table(r[0]); return true;   // GetPitchTable
+    case 0x1b:  // GetPitchTable (a DSi's looks in the wrong table, and games ask for a place 0x46a before it)
+        r[0] = pitch_table(c.ds->dsi && r[0] > 767 ? r[0] + 0x46a : r[0]);
+        return true;
     case 0x1c: r[0] = volume_table(r[0]); return true;  // GetVolumeTable
     case 0x1f:  // CustomHalt (ARM7)
         c.halted = true;
         return true;
     }
+    if (c.ds->dsi && dsi_swi(c, n)) return true;
     static int told;
     if (told++ < 20) log("[bios] ARM%d: SWI %02x not done (pc %08x)\n", c.arm9 ? 9 : 7, n, c.last_pc);
     return true;

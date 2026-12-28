@@ -2,12 +2,15 @@
 // screen) and the rendering engine, in software here: depth, textures in all seven formats, vertex colours, toon and highlight,
 // alpha test and blending. The picture is made at VBlank after the game's SWAP_BUFFERS and shown as engine A's BG0.
 #include "ds.h"
+#include "nap.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <thread>
 #include <math.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace ds {
 
@@ -16,20 +19,36 @@ namespace {
 typedef s32 Mtx[16];  // 20.12, row-major; a vertex is a row: v' = v * M
 
 struct Vertex {
-    float x, y, z, w;  // clip space
-    float r, g, b;     // 0-31
-    float s, t;        // texels
-    // screen
-    float sx, sy, sz, sw;
+    float sx, sy, sz, sw;  // on the screen (sw 0: not worked out yet)
+    float r, g, b;         // 0-31
+    float s, t;            // texels
+    float x, y, z, w;      // clip space
+    u32 out;               // the edges it is beyond: bits 0-2 right, top, far; 3-5 left, bottom, near
 };
 
 struct Poly {
     int nv;
-    Vertex v[10];
     u32 attr, tex, pltt;
-    bool translucent;
-    float ymin, ymax;
+    bool translucent, flat;
+    float v[10][9];  // each corner: a Vertex's first nine, as Poly3D's
+    Poly() {}        // (nothing cleared: a scene makes thousands, and add_polygon fills them)
 };
+
+typedef float vf4 __attribute__((vector_size(16)));
+typedef s32 vi4 __attribute__((vector_size(16)));
+static inline vf4 vf(float a) { return vf4{a, a, a, a}; }
+static inline vf4 load4(const float *q) {
+    vf4 v;
+    memcpy(&v, q, 16);
+    return v;
+}
+#if defined(__aarch64__)
+static inline vf4 vmax0(vf4 a) { return (vf4)vmaxq_f32((float32x4_t)a, vdupq_n_f32(0)); }
+static inline vf4 vleast(vf4 a, vf4 b) { return (vf4)vminq_f32((float32x4_t)a, (float32x4_t)b); }
+#else
+static inline vf4 vmax0(vf4 a) { return a < vf(0) ? vf(0) : a; }
+static inline vf4 vleast(vf4 a, vf4 b) { return b < a ? b : a; }
+#endif
 
 struct G3 {
     Mtx proj, pos, vec, tex;
@@ -54,6 +73,7 @@ struct G3 {
     u32 polyattr = 0, polyattr_cur = 0, teximage = 0, pltt = 0;
     int prim = 0;
     Vertex strip[4];
+    u8 order[4] = {0, 1, 2, 3};  // (the strip's corners by turn: the ones that stay for the next polygon aren't moved)
     int nstrip = 0, strip_count = 0;
     // lighting
     u16 diffuse = 0, ambient = 0, specular = 0, emission = 0;
@@ -61,13 +81,17 @@ struct G3 {
     u8 shine[128];
     s32 light_dir[4][3];
     u16 light_col[4];
-    // (the same as floats, made when they change: a normal comes for each vertex)
-    struct LightF { float lx, ly, lz, hx, hy, hz, lr, lg, lb; } lf[4] = {};
-    float mat[3][3] = {};  // specular, diffuse, ambient; red, green, blue (0-31)
-    float em[3] = {};      // emission
+    // (the same as floats, made when they change: a normal comes for each vertex. The four lights side by side: they are worked out at once)
+    vf4 lx = {}, ly = {}, lz = {}, hx = {}, hy = {}, hz = {};
+    vf4 lit[4] = {};  // each light's red, green, blue (0-1)
+    vf4 mat[3] = {};  // specular, diffuse, ambient; red, green, blue (0-31)
+    vf4 em = {};      // emission
     s32 normal[3];
     // viewport
     int vx1 = 0, vy1 = 0, vx2 = 255, vy2 = 191;
+    Around around;      // how far past the screen the scene being made goes
+    Around around_was;  // and the finished one
+    int beyond = 0;     // its polygons that are wholly out of the screen: the game isn't told of them
     // tests
     bool box_result = false;
     s32 pos_result[4] = {};
@@ -75,6 +99,7 @@ struct G3 {
     // polygon lists: being made, and the one swapped in for the next picture
     std::vector<Poly> polys, render_polys;
     bool swap_pending = false;
+    bool late = false;  // (this vblank's polygons wait for line 214, gpu3d_late)
     u32 swap_param = 0, render_swap = 0;
     u32 vertex_count = 0;
     // the rendering engine's registers
@@ -116,7 +141,28 @@ static void identity(Mtx m) {
     m[0] = m[5] = m[10] = m[15] = 0x1000;
 }
 
-static void mul(Mtx out, const Mtx a, const Mtx b) {  // out = a * b
+// row * M, in 64 bits: a row of a matrix, or a point (w then 1.0)
+#if defined(__aarch64__)
+struct Row64 { int64x2_t lo, hi; };
+static inline Row64 row_times(s32 x, s32 y, s32 z, const Mtx &m) {
+    const int32x4_t a = vld1q_s32(m), b = vld1q_s32(m + 4), c = vld1q_s32(m + 8);
+    int64x2_t lo = vmull_n_s32(vget_low_s32(a), x), hi = vmull_high_n_s32(a, x);
+    lo = vmlal_n_s32(lo, vget_low_s32(b), y), hi = vmlal_high_n_s32(hi, b, y);
+    lo = vmlal_n_s32(lo, vget_low_s32(c), z), hi = vmlal_high_n_s32(hi, c, z);
+    return {lo, hi};
+}
+#endif
+static void mul(Mtx out, const Mtx &a, const Mtx &b) {  // out = a * b
+#if defined(__aarch64__)
+    const int32x4_t last = vld1q_s32(b + 12);
+    int32x4_t r[4];
+    for (int i = 0; i < 4; i++) {
+        Row64 q = row_times(a[i * 4], a[i * 4 + 1], a[i * 4 + 2], b);
+        q.lo = vmlal_n_s32(q.lo, vget_low_s32(last), a[i * 4 + 3]), q.hi = vmlal_high_n_s32(q.hi, last, a[i * 4 + 3]);
+        r[i] = vshrn_high_n_s64(vshrn_n_s64(q.lo, 12), q.hi, 12);
+    }
+    for (int i = 0; i < 4; i++) vst1q_s32(out + i * 4, r[i]);
+#else
     Mtx r;
     for (int i = 0; i < 4; i++)
         for (int j = 0; j < 4; j++) {
@@ -125,6 +171,32 @@ static void mul(Mtx out, const Mtx a, const Mtx b) {  // out = a * b
             r[i * 4 + j] = (s32)(s >> 12);
         }
     memcpy(out, r, sizeof r);
+#endif
+}
+// a point through the clip matrix
+static inline vf4 through(s32 x, s32 y, s32 z, const Mtx &m) {
+#if defined(__aarch64__)
+    Row64 q = row_times(x, y, z, m);
+    const int32x4_t last = vld1q_s32(m + 12);
+    q.lo = vaddq_s64(q.lo, vshll_n_s32(vget_low_s32(last), 12)), q.hi = vaddq_s64(q.hi, vshll_high_n_s32(last, 12));
+    const float64x2_t lo = vcvtq_f64_s64(vshrq_n_s64(q.lo, 12)), hi = vcvtq_f64_s64(vshrq_n_s64(q.hi, 12));
+    return (vf4)vmulq_n_f32(vcvt_high_f32_f64(vcvt_f32_f64(lo), hi), 1 / 4096.f);
+#else
+    vf4 v;
+    for (int j = 0; j < 4; j++) v[j] = (float)(((s64)x * m[j] + (s64)y * m[4 + j] + (s64)z * m[8 + j] + 0x1000ll * m[12 + j]) >> 12) / 4096.f;
+    return v;
+#endif
+}
+// a normal through the vector matrix
+static inline vf4 turned(const s32 *n, const Mtx &m) {
+#if defined(__aarch64__)
+    const Row64 q = row_times(n[0], n[1], n[2], m);
+    return (vf4)vcvtq_n_f32_s32(vshrn_high_n_s64(vshrn_n_s64(q.lo, 12), q.hi, 12), 12);
+#else
+    vf4 v{};
+    for (int j = 0; j < 3; j++) v[j] = (float)(s32)(((s64)n[0] * m[j] + (s64)n[1] * m[4 + j] + (s64)n[2] * m[8 + j]) >> 12) / 4096.f;
+    return v;
+#endif
 }
 
 static void update_clip() { g.clip_dirty = true; }
@@ -142,7 +214,7 @@ static Mtx &current() {
 }
 
 // M = N * M, for the matrices the mode names
-static void mult(const Mtx n) {
+static void mult(const Mtx &n) {
     if (g.mode == 2) {
         mul(g.pos, n, g.pos);
         mul(g.vec, n, g.vec);
@@ -172,45 +244,35 @@ static void set_color(u16 c) {
 
 static void light_floats(int i) {
     const s32 *L = g.light_dir[i];
-    G3::LightF &f = g.lf[i];
-    f.lx = L[0] / 4096.f, f.ly = L[1] / 4096.f, f.lz = L[2] / 4096.f;
+    const float x = L[0] / 4096.f, y = L[1] / 4096.f, z = L[2] / 4096.f;
+    g.lx[i] = x, g.ly[i] = y, g.lz[i] = z;
     // half vector of the light and the line of sight (0, 0, -1)
-    f.hx = f.lx / 2, f.hy = f.ly / 2, f.hz = (f.lz - 1) / 2;
+    g.hx[i] = x / 2, g.hy[i] = y / 2, g.hz[i] = (z - 1) / 2;
     const u16 lc = g.light_col[i];
-    f.lr = (float)(lc & 31), f.lg = (float)((lc >> 5) & 31), f.lb = (float)((lc >> 10) & 31);
+    g.lit[i] = vf4{(float)(lc & 31), (float)((lc >> 5) & 31), (float)((lc >> 10) & 31), 0} / vf(31);
 }
+static vf4 rgb31(u16 c) { return vf4{(float)(c & 31), (float)((c >> 5) & 31), (float)((c >> 10) & 31), 0}; }
 static void material_floats() {
-    const u16 m[3] = {g.specular, g.diffuse, g.ambient};
-    for (int k = 0; k < 3; k++)
-        for (int c = 0; c < 3; c++) g.mat[k][c] = (float)((m[k] >> (5 * c)) & 31);
-    for (int c = 0; c < 3; c++) g.em[c] = (float)((g.emission >> (5 * c)) & 31);
+    g.mat[0] = rgb31(g.specular), g.mat[1] = rgb31(g.diffuse), g.mat[2] = rgb31(g.ambient);
+    g.em = rgb31(g.emission);
 }
 
 static void lighting() {
     // the vertex colour from the material and the lights on (POLYGON_ATTR bits 0-3), with the normal as the vector matrix turned it
-    s32 n[3];
-    for (int j = 0; j < 3; j++) {
-        s64 s = 0;
-        for (int k = 0; k < 3; k++) s += (s64)g.normal[k] * g.vec[k * 4 + j];
-        n[j] = (s32)(s >> 12);
+    const vf4 n = turned(g.normal, g.vec);
+    const vf4 nx = vf(n[0]), ny = vf(n[1]), nz = vf(n[2]);
+    const vf4 dif = vmax0(-(g.lx * nx + g.ly * ny + g.lz * nz));
+    vf4 sh = vmax0(-(g.hx * nx + g.hy * ny + g.hz * nz));
+    sh = vleast(sh * sh, vf(1));
+    vf4 c = g.em;
+    for (u32 on = g.polyattr_cur & 15, i = 0; on; on >>= 1, i++) {
+        if (!(on & 1)) continue;
+        float s = sh[i];
+        if (g.use_shine) s = g.shine[std::min(127, (int)(s * 127))] / 255.f;
+        c += (g.mat[0] * vf(s) + g.mat[1] * vf(dif[i]) + g.mat[2]) * g.lit[i];
     }
-    float r = g.em[0], gg = g.em[1], b = g.em[2];
-    const float nx = n[0] / 4096.f, ny = n[1] / 4096.f, nz = n[2] / 4096.f;
-    for (int i = 0; i < 4; i++) {
-        if (!((g.polyattr_cur >> i) & 1)) continue;
-        const G3::LightF &f = g.lf[i];
-        float dif = -(f.lx * nx + f.ly * ny + f.lz * nz);
-        if (dif < 0) dif = 0;
-        float sh = -(f.hx * nx + f.hy * ny + f.hz * nz);
-        if (sh < 0) sh = 0;
-        sh = sh * sh;
-        if (sh > 1) sh = 1;
-        if (g.use_shine) sh = g.shine[std::min(127, (int)(sh * 127))] / 255.f;
-        r += (g.mat[0][0] * sh + g.mat[1][0] * dif + g.mat[2][0]) * f.lr / 31.f;
-        gg += (g.mat[0][1] * sh + g.mat[1][1] * dif + g.mat[2][1]) * f.lg / 31.f;
-        b += (g.mat[0][2] * sh + g.mat[1][2] * dif + g.mat[2][2]) * f.lb / 31.f;
-    }
-    g.cr = std::min(r, 31.f), g.cg = std::min(gg, 31.f), g.cb = std::min(b, 31.f);
+    c = vleast(c, vf(31));
+    g.cr = c[0], g.cg = c[1], g.cb = c[2];
 }
 
 static void texcoord_from(int src) {
@@ -236,16 +298,17 @@ static void texcoord_from(int src) {
 // ---------------------------------------------------------------- polygons
 // (fixed arrays: a polygon of 4 corners cut by 6 planes has at most 10; nothing allocated for each polygon)
 enum { MAXV = 16 };
-static int clip_against(const Vertex *in, int n, Vertex *out, int axis, float sign) {
-    // keep sign*coord <= w
+static int clip_against(const Vertex *in, int n, Vertex *out, int axis, float sign, float far) {
+    // keep sign*coord <= w * far
     int m = 0;
     for (int i = 0; i < n; i++) {
         const Vertex &a = in[i], &b = in[i + 1 == n ? 0 : i + 1];
         const float ca = (axis == 0 ? a.x : axis == 1 ? a.y : a.z) * sign, cb = (axis == 0 ? b.x : axis == 1 ? b.y : b.z) * sign;
-        const bool ina = ca <= a.w, inb = cb <= b.w;
+        const float aw = a.w * far, bw = b.w * far;
+        const bool ina = ca <= aw, inb = cb <= bw;
         if (ina && m < MAXV) out[m++] = a;
         if (ina != inb && m < MAXV) {
-            const float t = (a.w - ca) / ((a.w - ca) - (b.w - cb));
+            const float t = (aw - ca) / ((aw - ca) - (bw - cb));
             Vertex &v = out[m++];
             v.x = a.x + (b.x - a.x) * t, v.y = a.y + (b.y - a.y) * t, v.z = a.z + (b.z - a.z) * t, v.w = a.w + (b.w - a.w) * t;
             v.r = a.r + (b.r - a.r) * t, v.g = a.g + (b.g - a.g) * t, v.b = a.b + (b.b - a.b) * t;
@@ -255,26 +318,72 @@ static int clip_against(const Vertex *in, int n, Vertex *out, int axis, float si
     return m;
 }
 
-static void add_polygon(const Vertex *vs, int n) {
-    if (g.polys.size() >= 2048) return;
-    const u32 attr = g.polyattr_cur;
+// how much further than the screen's edge, across (0) or down (1), what is drawn now is kept: a scene in perspective that fills the screen,
+// as far as is asked; the rest (what a game places on the screen itself, a part of it with a view of its own) as the DS does
+static bool in_perspective() { return g.proj[3] | g.proj[7] | g.proj[11]; }
+static float reach(int axis) {
+    if (axis == 0) return g.around.x && !g.vx1 && g.vx2 == 255 && in_perspective() ? 1 + g.around.x / 128.f : 1.f;
+    if (axis == 1) return g.around.y && !g.vy1 && g.vy2 == 191 && in_perspective() ? 1 + g.around.y / 96.f : 1.f;
+    return 1.f;
+}
+
+static inline u32 beyond(vf4 p, vf4 far) {  // Vertex::out
+    const vf4 w = vf(p[3]) * far;
+    const vi4 a = (p > w) & vi4{1, 2, 4, 0}, b = (-p > w) & vi4{8, 16, 32, 0};
+#if defined(__aarch64__)
+    return (u32)vaddvq_s32((int32x4_t)(a | b));
+#else
+    const vi4 c = a | b;
+    return (u32)(c[0] | c[1] | c[2]);
+#endif
+}
+static inline void on_screen(Vertex &q) {
+    const float w = q.w != 0 ? q.w : 0.0001f;
+    const vf4 d = load4(&q.x) / vf(w);
+    q.sx = (d[0] + 1) * (float)(g.vx2 - g.vx1 + 1) / 2 + g.vx1;
+    q.sy = 192 - ((d[1] + 1) * (float)(g.vy2 - g.vy1 + 1) / 2 + g.vy1);
+    q.sz = d[2];
+    q.sw = w;
+}
+static void add_polygon(Vertex *const *corners, int n) {
+    if ((int)g.polys.size() - g.beyond >= 2048 || g.polys.size() >= (size_t)k_polys) return;
+    const bool wide = g.around.x | g.around.y;
+    float far[3] = {1.f, 1.f, 1.f};
+    if (__builtin_expect(wide, 0)) {
+        far[0] = reach(0), far[1] = reach(1);
+        for (int i = 0; i < n; i++) corners[i]->out = beyond(load4(&corners[i]->x), vf4{far[0], far[1], 1, 1});
+    }
+    u32 any = 0, all = 63;
+    for (int i = 0; i < n; i++) any |= corners[i]->out, all &= corners[i]->out;
+    if (all) return;  // (wholly beyond an edge)
     Vertex buf[2][MAXV];
-    const Vertex *v = vs;
-    int cur = 0, nv = n;
-    for (int axis = 0; axis < 3 && nv; axis++)
-        for (int s = 0; s < 2 && nv; s++) {
-            const float sign = s ? -1.f : 1.f;
-            bool all_in = true;  // (most polygons are wholly inside: no copy for them)
-            for (int i = 0; i < nv && all_in; i++) {
-                const Vertex &q = v[i];
-                if ((axis == 0 ? q.x : axis == 1 ? q.y : q.z) * sign > q.w) all_in = false;
+    Vertex *cut[MAXV];
+    int nv = n;
+    if (any) {
+        for (int i = 0; i < n; i++) buf[1][i] = *corners[i];
+        const Vertex *v = buf[1];
+        int cur = 0;
+        for (int axis = 0; axis < 3 && nv; axis++)
+            for (int s = 0; s < 2 && nv; s++) {
+                if (!(any >> (axis + 3 * s) & 1)) continue;  // (all inside this edge, and what the others cut off doesn't change that)
+                nv = clip_against(v, nv, buf[cur], axis, s ? -1.f : 1.f, far[axis]);
+                v = buf[cur];
+                cur ^= 1;
             }
-            if (all_in) continue;
-            nv = clip_against(v, nv, buf[cur], axis, sign);
-            v = buf[cur];
-            cur ^= 1;
-        }
-    if (nv < 3 || nv > 10) return;
+        if (nv < 3 || nv > 10) return;
+        for (int i = 0; i < nv; i++) cut[i] = const_cast<Vertex *>(&v[i]), cut[i]->sw = 0;
+        corners = cut;
+    }
+    for (int i = 0; i < nv; i++)
+        if (corners[i]->sw == 0) on_screen(*corners[i]);
+    // facing, from the winding on screen (y down): counter-clockwise as seen is the front
+    float area = 0;
+    for (int i = 0; i < nv; i++) {
+        const Vertex &a = *corners[i], &b = *corners[i + 1 == nv ? 0 : i + 1];
+        area += a.sx * b.sy - b.sx * a.sy;
+    }
+    const u32 attr = g.polyattr_cur;
+    if (area < 0 ? !(attr & 0x80) : !(attr & 0x40)) return;
     g.polys.emplace_back();
     Poly &p = g.polys.back();
     p.nv = nv;
@@ -284,74 +393,51 @@ static void add_polygon(const Vertex *vs, int n) {
     const int alpha = (attr >> 16) & 31;
     const int fmt = (g.teximage >> 26) & 7;
     p.translucent = (alpha > 0 && alpha < 31) || fmt == 1 || fmt == 6;
-    p.ymin = 1e9f, p.ymax = -1e9f;
-    const float vw = (float)(g.vx2 - g.vx1 + 1), vh = (float)(g.vy2 - g.vy1 + 1);
-    for (int i = 0; i < p.nv; i++) {
-        Vertex q = v[i];
-        const float w = q.w != 0 ? q.w : 0.0001f;
-        q.sx = (q.x / w + 1) * vw / 2 + g.vx1;
-        q.sy = 192 - ((q.y / w + 1) * vh / 2 + g.vy1);
-        q.sz = q.z / w;
-        q.sw = w;
-        p.v[i] = q;
-        p.ymin = std::min(p.ymin, q.sy), p.ymax = std::max(p.ymax, q.sy);
+    p.flat = !in_perspective();
+    for (int i = 0; i < nv; i++) memcpy(p.v[i], &corners[i]->sx, sizeof p.v[i]);
+    if (__builtin_expect(far[0] > 1 || far[1] > 1, 0)) {
+        float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
+        for (int i = 0; i < nv; i++) {
+            x0 = std::min(x0, p.v[i][0]), x1 = std::max(x1, p.v[i][0]);
+            y0 = std::min(y0, p.v[i][1]), y1 = std::max(y1, p.v[i][1]);
+        }
+        if (x1 <= 0 || x0 >= 256 || y1 <= 0 || y0 >= 192) return void(g.beyond++);
     }
-    // facing, from the winding on screen (y down): counter-clockwise as seen is the front
-    float area = 0;
-    for (int i = 0; i < p.nv; i++) {
-        const Vertex &a = p.v[i], &b = p.v[(i + 1) % p.nv];
-        area += a.sx * b.sy - b.sx * a.sy;
-    }
-    const bool front = area < 0;
-    if (front ? !(attr & 0x80) : !(attr & 0x40)) {
-        g.polys.pop_back();
-        return;
-    }
-    g.vertex_count += p.nv;
+    g.vertex_count += nv;
 }
 
 static void vertex() {
     // position through the clip matrix
-    const s64 x = g.vx, y = g.vy, z = g.vz;
-    Vertex v;
-    const Mtx &m = clipm();
-    v.x = (float)((x * m[0] + y * m[4] + z * m[8] + 0x1000ll * m[12]) >> 12) / 4096.f;
-    v.y = (float)((x * m[1] + y * m[5] + z * m[9] + 0x1000ll * m[13]) >> 12) / 4096.f;
-    v.z = (float)((x * m[2] + y * m[6] + z * m[10] + 0x1000ll * m[14]) >> 12) / 4096.f;
-    v.w = (float)((x * m[3] + y * m[7] + z * m[11] + 0x1000ll * m[15]) >> 12) / 4096.f;
+    const vf4 at = through(g.vx, g.vy, g.vz, clipm());
     if (((g.teximage >> 30) & 3) == 3) texcoord_from(3);
+    u8 *const o = g.order;
+    Vertex &v = g.strip[o[g.nstrip++]];
+    memcpy(&v.x, &at, 16);
+    v.sw = 0;
     v.r = g.cr, v.g = g.cg, v.b = g.cb;
     v.s = g.out_s, v.t = g.out_t;
+    v.out = beyond(at, vf(1));
+    const int full = g.prim & 1 ? 4 : 3;
+    if (g.nstrip < full) return;
+    Vertex *const q[4] = {&g.strip[o[0]], &g.strip[o[1]], &g.strip[o[2]], &g.strip[o[3]]};
     switch (g.prim) {
     case 0:  // triangles
-        g.strip[g.nstrip++] = v;
-        if (g.nstrip == 3) add_polygon(g.strip, 3), g.nstrip = 0;
-        break;
     case 1:  // quads
-        g.strip[g.nstrip++] = v;
-        if (g.nstrip == 4) add_polygon(g.strip, 4), g.nstrip = 0;
+        add_polygon(q, full), g.nstrip = 0;
         break;
-    case 2:  // triangle strip
-        g.strip[g.nstrip++] = v;
-        if (g.nstrip == 3) {
-            if (g.strip_count & 1) {
-                const Vertex t[3] = {g.strip[1], g.strip[0], g.strip[2]};
-                add_polygon(t, 3);
-            } else {
-                add_polygon(g.strip, 3);
-            }
-            g.strip_count++;
-            g.strip[0] = g.strip[1], g.strip[1] = g.strip[2], g.nstrip = 2;
-        }
+    case 2: {  // triangle strip
+        Vertex *const odd[3] = {q[1], q[0], q[2]};
+        add_polygon(g.strip_count++ & 1 ? odd : q, 3);
+        const u8 first = o[0];
+        o[0] = o[1], o[1] = o[2], o[2] = first, g.nstrip = 2;
         break;
-    case 3:  // quad strip: 0 1 3 2, then on in pairs
-        g.strip[g.nstrip++] = v;
-        if (g.nstrip == 4) {
-            const Vertex q[4] = {g.strip[0], g.strip[1], g.strip[3], g.strip[2]};
-            add_polygon(q, 4);
-            g.strip[0] = g.strip[2], g.strip[1] = g.strip[3], g.nstrip = 2;
-        }
+    }
+    case 3: {  // quad strip: 0 1 3 2, then on in pairs
+        Vertex *const quad[4] = {q[0], q[1], q[3], q[2]};
+        add_polygon(quad, 4);
+        std::swap(o[0], o[2]), std::swap(o[1], o[3]), g.nstrip = 2;
         break;
+    }
     }
 }
 
@@ -368,9 +454,10 @@ static void box_test(const u32 *p) {
     bool inside = true;
     for (int axis = 0; axis < 3 && inside; axis++)
         for (int sgn = -1; sgn <= 1 && inside; sgn += 2) {
+            const float far = reach(axis);
             bool all_out = true;
             for (int i = 0; i < 8; i++)
-                if (sgn * c[i][axis] <= c[i][3]) all_out = false;
+                if (sgn * c[i][axis] <= c[i][3] * far) all_out = false;
             if (all_out) inside = false;
         }
     g.box_result = inside;
@@ -574,6 +661,7 @@ static void command_run(u32 cmd, const u32 *p) {
         break;
     case 0x60:
         g.vx1 = p[0] & 0xff, g.vy1 = (p[0] >> 8) & 0xff, g.vx2 = (p[0] >> 16) & 0xff, g.vy2 = (p[0] >> 24) & 0xff;
+        for (Vertex &v : g.strip) v.sw = 0;
         break;
     case 0x70: box_test(p); break;
     case 0x71: {
@@ -606,6 +694,25 @@ static void feed_param(u32 cmd, u32 v) {
     }
 }
 
+// a command of the packed word is done: the next one
+static void next_command() {
+    g.cmds >>= 8, g.ncmds--;
+    while (g.ncmds) {
+        const u32 c = g.cmds & 0xff;
+        if (c == 0) {
+            g.cmds >>= 8, g.ncmds--;
+            continue;
+        }
+        if (NPARAMS[c] == 0) {
+            command(c, nullptr);
+            g.cmds >>= 8, g.ncmds--;
+            continue;
+        }
+        g.cur = c, g.nparams = 0;
+        break;
+    }
+}
+
 static void fifo_word(u32 v) {
     if (g.ncmds == 0) {
         // a new packed word: up to four commands; those with no parameters run at once
@@ -626,23 +733,7 @@ static void fifo_word(u32 v) {
         return;
     }
     feed_param(g.cur, v);
-    if (g.cur == 0) {  // that command is done: the next of the word
-        g.cmds >>= 8, g.ncmds--;
-        while (g.ncmds) {
-            const u32 c = g.cmds & 0xff;
-            if (c == 0) {
-                g.cmds >>= 8, g.ncmds--;
-                continue;
-            }
-            if (NPARAMS[c] == 0) {
-                command(c, nullptr);
-                g.cmds >>= 8, g.ncmds--;
-                continue;
-            }
-            g.cur = c, g.nparams = 0;
-            break;
-        }
-    }
+    if (g.cur == 0) next_command();
 }
 
 // ---------------------------------------------------------------- rendering
@@ -995,7 +1086,7 @@ static void render(const Frame3D &f, int ylo = 0, int yhi = 192) {
 }  // namespace
 
 // the pictures' polygons, kept for a GPU (Frame3D): a ring of four, each with its serial, so one still being drawn elsewhere when
-// it's reused is seen to be gone (gpu3d_snapshot gives null). 5.4 MB: taken when a game starts (gpu3d_reset), not with the program, which
+// it's reused is seen to be gone (gpu3d_snapshot gives null). 7 MB: taken when a game starts (gpu3d_reset), not with the program, which
 // may be playing a 3DS game
 static Frame3D *snaps;
 static u32 serial = 0;
@@ -1008,33 +1099,36 @@ void snapshot(Ds &d, u16 disp3d, bool wbuf) {
     f.clear_color = g.clear_color, f.clear_alpha = g.clear_alpha, f.clear_depth = g.clear_depth;
     f.alpha_ref = g.alpha_ref;
     memcpy(f.toon, g.toon, sizeof f.toon);
+    f.around = g.around_was, f.deep = false;
     int n = 0;
     bool textured = false;
     for (const Poly &p : g.render_polys) {
-        if (n >= 2048) break;
+        if (n >= k_polys) break;
         if (((p.attr >> 4) & 3) == 3) continue;  // (shadow polygons: not drawn yet)
         Poly3D &o = f.polys[n++];
+        o.flat = p.flat, f.deep |= !p.flat;
         o.nv = (u8)p.nv, o.translucent = p.translucent, o.attr = p.attr, o.tex = p.tex, o.pltt = p.pltt;
         textured |= ((p.tex >> 26) & 7) != 0;
-        for (int i = 0; i < p.nv; i++) {
-            const Vertex &q = p.v[i];
-            float *v = o.v[i];
-            v[0] = q.sx, v[1] = q.sy, v[2] = q.sz, v[3] = q.sw, v[4] = q.r, v[5] = q.g, v[6] = q.b, v[7] = q.s, v[8] = q.t;
-        }
+        memcpy(o.v, p.v, sizeof p.v[0] * (size_t)p.nv);
     }
     f.npolys = n;
     f.textured = textured && (disp3d & 1);
     if (f.textured) {
-        for (int i = 0; i < 4; i++) {
-            const u32 m = d.map_tex[i];
-            if (m == ~0u) memset(f.tex + i * 0x20000, 0, 0x20000);
-            else memcpy(f.tex + i * 0x20000, d.vram + m, 0x20000);
-        }
-        for (int i = 0; i < 8; i++) {
-            const u32 m = d.map_texpal[i];
-            if (m == ~0u) memset(f.pal + i * 0x4000, 0, 0x4000);
-            else memcpy(f.pal + i * 0x4000, d.vram + m, 0x4000);
-        }
+        // (most games leave their textures where they are for whole scenes: 640 KB that needn't be copied again for each picture)
+        u64 all = 0xcbf29ce484222325ull;
+        auto slot = [&](u8 *to, u32 size, u32 m, u32 &from, u32 &stamp) {
+            const int b = m == ~0u ? -1 : k_bank_of[m >> 14];
+            const u32 now = b < 0 ? 0 : d.bank_stamp[b];
+            if (from != m || stamp != now || (b >= 0 && b == d.cap_bank)) {
+                if (b < 0) memset(to, 0, size);
+                else memcpy(to, d.vram + m, size);
+                from = m, stamp = now;
+            }
+            all = (all ^ m ^ (u64)now << 32) * 0x100000001b3ull, all ^= all >> 29;
+        };
+        for (int i = 0; i < 4; i++) slot(f.tex + i * 0x20000, 0x20000, d.map_tex[i], f.tex_from[i], f.tex_stamp[i]);
+        for (int i = 0; i < 8; i++) slot(f.pal + i * 0x4000, 0x4000, d.map_texpal[i], f.pal_from[i], f.pal_stamp[i]);
+        f.textures = all;
     }
     __atomic_store_n(&f.serial, serial + 1, __ATOMIC_RELEASE);
     serial++;
@@ -1042,6 +1136,7 @@ void snapshot(Ds &d, u16 disp3d, bool wbuf) {
 }  // namespace
 
 u32 gpu3d_serial() { return g.have_picture ? serial : 0; }
+bool gpu3d_deep() { return g.have_picture && snaps[serial & 3].deep; }
 
 void gpu3d_see_through(u8 *lines, u8 (*span)[2]) {
     const Frame3D &f = snaps[serial & 3];
@@ -1076,10 +1171,10 @@ const Frame3D *gpu3d_snapshot(u32 s) {
 static bool drawing = false;  // (the picture being drawn on another core)
 static void finish(Ds &d);
 
-namespace geo { void sync(); }
+namespace geo { void sync(); void forget(); }
 void gpu3d_reset(Ds &d) {
     if (!snaps) snaps = new Frame3D[4]();
-    geo::sync();
+    geo::sync(), geo::forget();
     finish(d);
     g.polys.clear();
     g.render_polys.clear();
@@ -1090,7 +1185,7 @@ void gpu3d_reset(Ds &d) {
     g.pos_sp = g.proj_sp = g.tex_sp = 0;
     g.ncmds = 0, g.nparams = 0, g.cur = 0;
     g.have_picture = false;
-    g.swap_pending = false;
+    g.swap_pending = g.late = false;
 }
 
 static void port_word(u32 cmd, u32 v) {  // a write to a command's own port
@@ -1143,6 +1238,7 @@ void release() {  // after the vblank's swap: on with them, to the next swap
     held.erase(held.begin(), held.begin() + (ptrdiff_t)i);
     held_n.store((u32)held.size(), std::memory_order_relaxed);
 }
+void forget() { held.clear(), held_n = 0, stalled = false; }
 void run_now(u64 e) {
     const u32 tag = (u32)(e >> 32), v = (u32)e;
     if (tag == 0) fifo_word(v);
@@ -1160,7 +1256,7 @@ void worker(void *) {
             }
             // (nothing for a while: a short sleep, and a look again. No lock for the game's core to wake it with: a lock this
             // thread held while a busier one had its core would hold the game up as long)
-            std::this_thread::sleep_for(std::chrono::microseconds(50));
+            dsnap::nap();
         }
         const u32 h = head.load(std::memory_order_acquire);
         while (t != h) {
@@ -1212,7 +1308,7 @@ u64 gpu3d_geometry_waited_ns() { return geo::waited_ns.exchange(0, std::memory_o
 
 void gpu3d_write(Ds &d, u32 a, u32 v, int size) {
     const u32 o = a & 0xfff;
-    if (o >= 0x400 && o < 0x5d0 && geo::held_n.load(std::memory_order_relaxed) >= 256) geo::stalled = true;
+    if (o >= 0x400 && o < 0x5d0 && geo::held_n.load(std::memory_order_relaxed) >= 256) geo::stalled = true, d.cut = d.long9;
     if (o >= 0x400 && o < 0x440) {  // the FIFO
         if (size == 4) geo::push(v);
         return;
@@ -1261,6 +1357,23 @@ void gpu3d_write(Ds &d, u32 a, u32 v, int size) {
 // once here, so it is always both: the interrupt is on whenever it's asked for, and again once taken (as the hardware's, which
 // holds it while the FIFO is so). Games send their commands a piece at a time on it.
 void gpu3d_fifo_push(u32 v) { geo::push(v); }
+// Words that follow one another in memory: a command whose parameters are all there takes them from there
+void gpu3d_fifo_run(const u32 *p, u32 n) {
+    const u32 *const end = p + n;
+    if (!geo::on.load(std::memory_order_relaxed)) {
+        while (p != end && !g.swap_pending) {
+            const u32 want = g.ncmds && !g.nparams ? NPARAMS[g.cur & 0xff] : 0;
+            if (!want || (u32)(end - p) < want) {
+                fifo_word(*p++);
+                continue;
+            }
+            command(g.cur, p);
+            p += want, g.cur = 0;
+            next_command();
+        }
+    }
+    while (p != end) geo::push(*p++);
+}
 bool gpu3d_stalled() { return geo::stalled; }
 bool gpu3d_fifo_takes() { return geo::held_n.load(std::memory_order_relaxed) < 128; }
 
@@ -1287,7 +1400,7 @@ u32 gpu3d_read(Ds &d, u32 a, int size) {
         st |= (u32)(d.io9[0x603] & 0xc0) << 24;
         return o == 0x602 ? st >> 16 : (size == 2 ? st & 0xffff : st);
     }
-    if (o == 0x604) return (u32)std::min<size_t>(g.polys.size(), 2048) | (u32)std::min<u32>(g.vertex_count, 6144) << 16;
+    if (o == 0x604) return (u32)std::min<size_t>(g.polys.size() - (size_t)g.beyond, 2048) | (u32)std::min<u32>(g.vertex_count, 6144) << 16;
     if (o == 0x606) return std::min<u32>(g.vertex_count, 6144);
     if (o == 0x320) return 46;
     if (o >= 0x620 && o < 0x630) return (u32)g.pos_result[(o - 0x620) / 4];
@@ -1349,12 +1462,23 @@ void gpu3d_vblank(Ds &d) {
     d.swaps3d++;
     g.render_polys.swap(g.polys);
     g.polys.clear();
-    g.vertex_count = 0;
+    g.vertex_count = 0, g.beyond = 0;
+    g.around_was = g.around;
+    g.around = {std::max(d.around[0].x, d.around[1].x), std::max(d.around[0].y, d.around[1].y)};
     g.render_swap = g.swap_param;
-    start(d);
+    g.late = true;
     geo::release();
     if (gpu3d_fifo_takes()) dma_trigger(d.c9, 7);
     gpu3d_fifo_irq(d);
+}
+
+// Games copy their textures in the vblank that shows their polygons, and the console draws from line 214 on, when they are there. Drawn at the
+// vblank's start, a menu's new frame or a text box had for a moment what was in that memory before
+void gpu3d_late(Ds &d) {
+    if (!g.late) return;
+    g.late = false;
+    geo::sync();
+    start(d);
 }
 
 void gpu3d_render(Ds &d) {

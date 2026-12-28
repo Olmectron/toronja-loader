@@ -1,5 +1,6 @@
 // Force-included for the Switch build: small stand-ins for macOS-only calls in the runtime.
 #pragma once
+#include "../card.h"
 #ifdef __cplusplus
 #include <algorithm>
 #include <pthread.h>

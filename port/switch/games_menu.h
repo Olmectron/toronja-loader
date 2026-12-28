@@ -8,7 +8,7 @@
 namespace games_menu {
 
 // The list, until a game is ready to start: its files and its code prepared. Leaves the program with +. "" for a 3DS
-// game, in t; a DS game's file otherwise, which needs nothing
+// game, in t; otherwise a DS's or a Game Boy's file, which needs nothing (or direct::k_no_cartridge)
 std::string choose(direct::Title &t);
 bool usb_ready(std::string &why);  // the USB drive read, with a screen meanwhile: for a file on it opened with no list
 // One game, by its title id or its file's path, with no list: what it needs prepared with the same screens. False with the reason

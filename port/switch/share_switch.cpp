@@ -54,6 +54,8 @@ void switch_sockets_close() {
     if (sockets_state == 1) socketExit();
     sockets_state = 0;
 }
+bool switch_ldn_taken();  // localplay_switch.cpp: the game's own local play has the local wireless
+bool switch_sockets_made() { return sockets_state == 1; }
 bool switch_sockets() {
     int &state = sockets_state;
     if (!state) {
@@ -103,6 +105,11 @@ std::atomic<bool> ack_seen{false}, completed_seen{false}, menu_request{false}, f
 std::atomic<int> layout_request{-1}, fps_request{-1}, host_layout{0};
 std::thread thread;
 int mode_now;
+u32 cores;  // (use_cores)
+
+void go_to_cores(int priority) {
+    if (cores) svcSetThreadCoreMask(CUR_THREAD_HANDLE, __builtin_ctz(cores), cores), svcSetThreadPriority(CUR_THREAD_HANDLE, priority);
+}
 
 // the receiver's amiibo (m held): the one it read, not taken yet; and a write asked of it, sent by the sender until answered
 std::atomic<bool> amiibo_wanted{false};
@@ -140,6 +147,10 @@ void ldn_close() {
 }
 
 bool ldn_host() {
+    if (switch_ldn_taken()) {  // (one network at a time: making this one would end the game's)
+        LOG("[share] the game's local play has the local wireless\n");
+        return false;
+    }
     Result rc = ldnInitialize(LdnServiceType_User);
     LOG("[share] ldnInitialize: %x\n", rc);
     if (R_FAILED(rc)) return false;
@@ -286,6 +297,7 @@ void on_packet(int sock, const u8 *data, size_t size, const sockaddr_in &from) {
 // late, and a tap's press and release then went through back to back, too close together for the game to see the press.
 void listen_thread(int sock) {
     svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2C);  // above the game's threads (0x3B): it only wakes for a datagram, and does little
+    go_to_cores(0x2C);
     u8 in[1024];
     int errors = 0;
     while (running && !broken) {
@@ -394,7 +406,7 @@ void session(bool wireless) {
         if (wireless && Clock::now() - ldn_checked >= std::chrono::seconds(1)) {
             ldn_checked = Clock::now();
             LdnState st;
-            if (const Result rc = ldnGetState(&st); R_FAILED(rc) || st != LdnState_AccessPointCreated) {
+            if (const Result rc = ldnGetState(&st); R_FAILED(rc) || st != LdnState_AccessPointCreated || switch_ldn_taken()) {
                 LOG("[share] the local wireless network is gone (state %d, %x): making it again\n", R_FAILED(rc) ? -1 : (int)st, rc);
                 broken = true;
                 break;
@@ -496,7 +508,7 @@ void session(bool wireless) {
     broken = broken || !running;  // (the listener stops on either)
     listener.join();
     close(sock);
-    if (wireless) ldn_close();
+    if (wireless) switch_ldn_taken() ? ldnExit() : ldn_close();  // (the game's local play took it meanwhile: its network isn't this one's to end)
     {
         std::lock_guard<std::mutex> lk(m);
         client_active = false;
@@ -507,6 +519,7 @@ void session(bool wireless) {
 }
 
 void network_thread() {
+    go_to_cores(0x2D);
     const bool wireless = mode_now == WIRELESS;
     for (int attempt = 0; running; attempt++) {
         if (attempt) {
@@ -526,6 +539,8 @@ void network_thread() {
     LOG("[share] stopped\n");
 }
 }  // namespace
+
+void use_cores(uint32_t mask) { cores = mask; }
 
 void start(int mode) {
     stop();

@@ -61,6 +61,9 @@ struct Ncch {
 };
 
 enum class Kind { game, demo, update, dlc, other };
+// What a game of the 3DS's shop is inside: a 3DS's own, a Game Boy Advance's (its cartridge as the program's code), or a DSi's (its card's image,
+// which its .cia holds in place of the 3DS's kind of program). The last two aren't played from there: install() takes the game out.
+enum class Inside { ctr, gba, dsi };
 
 struct Content {
     u32 id = 0;
@@ -73,6 +76,7 @@ struct Content {
 struct Dump {
     std::string path;
     Kind kind = Kind::other;
+    Inside inside = Inside::ctr;
     u64 title_id = 0;
     u16 version = 0;
     bool cia = false, encrypted = false;
@@ -89,7 +93,8 @@ struct Dump {
 
     // content `n` of contents (or the game's partition, 0), opened
     bool content(size_t n, const Keys *keys, Ncch &out, std::string &why) const;
-    bool program(const Keys *keys, Ncch &out, std::string &why) const;  // the first there is
+    size_t first_content() const;                                       // the first there is: a game's program
+    bool program(const Keys *keys, Ncch &out, std::string &why) const;  // it, opened
     SourcePtr raw(size_t n, const Keys *keys, std::string &why) const;  // the same with only the CIA's own encryption taken off
 
     u32 unique() const { return (u32)title_id; }  // a game's, its update's and its DLC's
@@ -100,6 +105,7 @@ struct Dump {
 
 bool open_ncch(SourcePtr src, const Place &place, const Keys *keys, Ncch &out, std::string &why, bool *needs_keys = nullptr);
 bool unpack_code(const Bytes &in, Bytes &out);
+u32 crc16(const u8 *p, size_t n);  // (a DS card's own checks)
 std::string smdh_name(const Bytes &smdh);  // the English (else the Japanese) short name, UTF-8
 bool write_file(const std::string &path, const void *d, size_t n);  // whole or not at all
 bool read_file(const std::string &path, Bytes &to);

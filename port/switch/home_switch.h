@@ -4,11 +4,16 @@
 
 namespace home_menu {
 
-constexpr char k_keys[] = "sdmc:/switch/prod.keys";  // where Lockpick_RCM leaves the console's own
+constexpr char k_keys[] = CARD "/switch/prod.keys";  // where Lockpick_RCM leaves the console's own
 
 bool from_icon();                // whether this program was started from one
-bool installed(u64 game);        // its 3DS title ID
-bool install(const direct::Game &game, std::string &why);
-bool remove(u64 game, std::string &why);
+struct Shortcut {
+    u64 id;                     // the icon's own title: direct::home_id() or home_file_id()
+    std::string name, author, game;  // game: what --game is given, a 3DS game's title ID or a file's path
+};
+std::string author(const direct::Bytes &smdh);  // who made a 3DS game, by its icon's file
+bool installed(u64 id);
+bool install(const Shortcut &s, const std::vector<unsigned> &picture, std::string &why);  // picture: home_picture.h's icon_of()
+bool remove(u64 id, std::string &why);
 
 }  // namespace home_menu

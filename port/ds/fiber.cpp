@@ -1,4 +1,5 @@
 // Fibers (fiber.h)
+#ifndef DS_SEAT  // (once in the program: core.h)
 #include "fiber.h"
 
 #include <stdint.h>
@@ -123,3 +124,4 @@ Fib *fib_self() {
 void fib_switch(Fib *from, Fib *to) { swapcontext(&from->uc, &to->uc); }
 }  // namespace ds
 #endif
+#endif  // DS_SEAT

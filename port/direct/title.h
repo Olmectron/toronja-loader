@@ -1,6 +1,7 @@
 // The games on the card and what each one plays with: its update, its add-on content and its mods, from the files as they are. What
 // builder/pipeline.py does when it unpacks a game for a build, here at a game's start and only when something changed.
 #pragma once
+#include "../card.h"
 #include <map>
 #include <string>
 #include <vector>
@@ -15,13 +16,15 @@ struct Game {
     std::vector<Dump> base, updates, dlc;  // the best of each first: plain before encrypted, then the newest
     std::vector<Dump> spare;               // encrypted files whose decrypted copy is there too: they can be deleted
     Bytes icon;                            // its SMDH, empty without
+    std::vector<u32> picture;              // a DSi game's in its place: 32x32, RGBA
     std::string problem;                   // why it can't be played yet; "" if it can
-    bool encrypted() const { return base.empty() || base[0].encrypted; }
+    Inside inside() const { return base.empty() ? Inside::ctr : base[0].inside; }
+    bool encrypted() const { return base.empty() || base[0].encrypted || inside() != Inside::ctr; }  // (not to be played as it is)
     bool to_install() const;               // whether any part needs decrypting
 };
 
 struct Folders {
-    std::string card = "sdmc:";           // before every path (the tests' is a folder)
+    std::string card = CARD;           // before every path (the tests' is a folder)
     std::string games() const { return card + "/3ds-nx/games"; }
     std::string keys() const { return card + "/3ds-nx/keys"; }
     std::string installed(u64 id) const;  // where the decrypted copies of a game, its update and its add-on content go: its folder in games()

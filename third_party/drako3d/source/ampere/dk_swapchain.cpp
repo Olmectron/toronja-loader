@@ -15,6 +15,9 @@ namespace
 	constexpr u8 s_blockFormatBlockLinear = 1;
 	constexpr u64 s_presentFlagImage = 1;
 	constexpr u64 s_releaseTimeoutNs = 1'000'000'000;
+	Mutex s_lastLock;               // (3ds-nx patch 5) the last picture sent to the display, and when it lets go of it
+	GsvNativeSync s_lastRelease;
+	u32 s_lastShown;
 
 	// FP16 formats are left out currently
 	u32 getDisplayPixelFormat(DkImageFormat format)
@@ -192,8 +195,40 @@ bool Swapchain::acquireLayerSlot(u8& slot)
 	}
 }
 
+// (3ds-nx patch 5) Returns as the display takes another picture in the place of the last one sent, which it does at one of its VBlanks: 1.
+// 0: not in that time, or it had already (no telling when); -1: there is no picture to go by.
+extern "C" int drako3d_next_beat(u64 timeout_ns)
+{
+	mutexLock(&s_lastLock);
+	GsvNativeSync last = s_lastRelease;
+	u32 shown = s_lastShown;
+	mutexUnlock(&s_lastLock);
+	if (!shown || !hasDependency(last))
+		return -1;
+	u64 start = armGetSystemTick();
+	for (bool first = true;; first = false)
+	{
+		bool reached = false;
+		if (R_FAILED(gsvSyncCheckNative(nvdev::sync(), &last, &reached)))
+			return -1;
+		if (reached)
+		{
+			if (!first)
+				return 1;
+			svcSleepThread(1'000'000);
+			return 0;
+		}
+		if (armTicksToNs(armGetSystemTick() - start) > timeout_ns)
+			return 0;
+		svcSleepThread(400'000);
+	}
+}
+
 Swapchain::~Swapchain()
 {
+	mutexLock(&s_lastLock);
+	s_lastShown = 0;
+	mutexUnlock(&s_lastLock);
 	// (waits for a slot: without one the image stayed on the display while its memory went back to the program)
 	u8 layerSlot = 0;
 	if (m_layer && m_onScreen >= 0 && acquireLayerSlot(layerSlot))
@@ -298,6 +333,9 @@ void Swapchain::presentImage(int imageSlot, DkFence const& fence)
 	}
 	m_onScreen = imageSlot;
 	m_slots[imageSlot].release = release;
+	mutexLock(&s_lastLock);  // (3ds-nx patch 5)
+	s_lastRelease = release, s_lastShown ++;
+	mutexUnlock(&s_lastLock);
 	releaseSlot(imageSlot);
 }
 

@@ -1,6 +1,6 @@
 // The DS as a whole: loading the game's card image, starting it the way the firmware does (direct boot), and the frame: 263 lines of
 // 2130 system cycles, the processors taking turns in short slices, with the display, DMA and timers between.
-#include "ds.h"
+#include "dsi.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -14,6 +14,17 @@ namespace ds {
 
 void log(const char *fmt, ...) {
     va_list ap;
+#ifdef DS_NET  // (two of them side by side: when, by the clock both have)
+    fprintf(stderr, "%.2f ", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count());
+#endif
+#ifdef DS_SEAT  // (the second DS at this console: its lines whole, among the first's)
+    char line[512] = "(2) ";
+    va_start(ap, fmt);
+    vsnprintf(line + 4, sizeof line - 4, fmt, ap);
+    va_end(ap);
+    fputs(line, stderr);
+    return;
+#endif
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
     va_end(ap);
@@ -22,6 +33,7 @@ void log(const char *fmt, ...) {
 void raise_irq(Cpu &c, int bit) {
     c.iflags |= 1u << bit;
     c.idle = false;
+    if (Ds &d = *c.ds; d.long9 && !c.arm9) d.cut = true;  // (its turn now)
 }
 
 template <class V> static u16 rd16le(const V &v, u32 o) { return o + 2 <= v.size() ? (u16)(v[o] | v[o + 1] << 8) : 0; }
@@ -36,7 +48,7 @@ bool load_rom(Ds &d, const std::string &path, std::string *err) {
         *err = "too small for a DS card image";
         return false;
     }
-    return true;
+    return open_secure_area(d.rom, err) && dsi_load(d, err);
 }
 
 static void *zalloc(size_t n) {
@@ -46,8 +58,12 @@ static void *zalloc(size_t n) {
 }
 
 void reset(Ds &d) {
-    if (!d.main_ram) {
-        d.main_ram = (u8 *)zalloc(0x400000);
+    if (const u32 mask = d.dsi ? 0xffffff : 0x3fffff; !d.main_ram || d.ram_mask != mask) {
+        free(d.main_ram);
+        d.main_ram = (u8 *)zalloc(mask + 1), d.ram_mask = mask;
+    }
+    if (d.dsi) dsi_reset(d);
+    if (!d.swram) {
         d.swram = (u8 *)zalloc(0x8000);
         d.wram7 = (u8 *)zalloc(0x10000);
         d.itcm = (u8 *)zalloc(0x8000);
@@ -62,6 +78,7 @@ void reset(Ds &d) {
         d.c7.pt = (u8 **)zalloc(sizeof(u8 *) << 20);
         d.c7.ptx = (const u8 **)zalloc(sizeof(u8 *) << 20);
         d.f2d = (Frame2D *)zalloc(sizeof(Frame2D));
+        d.sent = (Sent2D *)zalloc(sizeof(Sent2D));
     }
 #ifdef DS_JIT
     jit_init(d);
@@ -70,7 +87,10 @@ void reset(Ds &d) {
     cpu_reset(d.c7, false, &d);
     bios_init(d);
     firmware_build(d);
+    d.sys_cycles = 0;
+    wifi_reset(d);
     gpu3d_reset(d);
+    spu_reset();
 
     const Rom &r = d.rom;
     char title[17] = {};
@@ -141,6 +161,10 @@ void reset(Ds &d) {
         d.dma9[i] = Dma{};
         d.dma7[i] = Dma{};
     }
+    c9.timers_at = c7.timers_at = 0;
+    vram_stamp(d, -1);
+    d.div_due = d.sqrt_due = true;
+    if (d.dsi) dsi_boot(d);
 }
 
 #ifdef DS_PROF
@@ -154,6 +178,34 @@ struct ProfT { int i; std::chrono::steady_clock::time_point t0 = std::chrono::st
 #endif
 
 // ---------------------------------------------------------------- DMA
+// The ARM9's own fast memories (TCM) aren't on the bus: a DMA finds what is under them. A game that clears "address 0" this way clears nothing,
+// and not its own code in the ITCM.
+static bool dma_meets_tcm(const Ds &d, u32 from, int step, u32 n) {
+    const s64 end = (s64)from + (s64)step * (n - 1), lo = std::min<s64>(from, end), hi = std::max<s64>(from, end);
+    return lo < 0x02000000 || ((d.c9.cp15_ctrl & (1u << 16)) && lo < (s64)d.c9.dtcm_base + d.c9.dtcm_size && hi >= d.c9.dtcm_base);
+}
+static bool dma_place(const Ds &d, u32 &a) {  // the address without them; false: nothing is there
+    if (a < 0x02000000) return false;
+    if (!(d.c9.cp15_ctrl & (1u << 16)) || a - d.c9.dtcm_base >= d.c9.dtcm_size) return true;
+    if (d.dsi) return dsi_dma_place(a);
+    a ^= 0x800000;  // (main memory and the shared one repeat all along their 16 MB: the same place, away from the DTCM)
+    return (a >> 24) == 2 || (a >> 24) == 3;
+}
+// Forward and between memories, a piece of a page at a time; false: not all of it is memory, or it is over itself
+static bool dma_copy(Cpu &c, u32 s, u32 t, u32 bytes) {
+    const auto each = [&](auto &&go) {
+        for (u32 at = 0; at < bytes;) {
+            const u32 a = s + at, b = t + at, k = std::min(bytes - at, 0x1000 - std::max(a & 0xfff, b & 0xfff));
+            const u8 *from = c.pt[a >> 12];
+            u8 *to = c.jc.ptw[b >> 12];
+            if (!from || !to || !go(to + (b & 0xfff), from + (a & 0xfff), k)) return false;
+            at += k;
+        }
+        return true;
+    };
+    if (!each([&](u8 *to, const u8 *from, u32) { return (u64)(to - from) + bytes > 2 * (u64)bytes; })) return false;  // (this far apart, or more)
+    return each([](u8 *to, const u8 *from, u32 k) { return memcpy(to, from, k), true; });
+}
 static void dma_run(Cpu &c, int ch) {
     Ds &d = *c.ds;
     Dma &m = (c.arm9 ? d.dma9 : d.dma7)[ch];
@@ -171,10 +223,25 @@ static void dma_run(Cpu &c, int ch) {
     const u32 mode = c.arm9 ? (m.cnt >> 27) & 7 : ((m.cnt >> 28) & 3);
     // (a card transfer moves a word at a time, as the card has it ready: all of it at once here)
     u32 s = m.cur_src, t = m.cur_dst;
-    if (word && c.arm9 && dstep == 0 && (t >> 24) == 4 && (t & 0xffffff) >= 0x400 && (t & 0xffffff) < 0x440) {
+    if (c.arm9 && mode == 2 && dstep > 0 && (t >> 24 == 5 || t >> 24 == 6)) gpu2d_sent(d, t & ~(unit - 1), n * unit);
+    if (c.arm9 && n && (dma_meets_tcm(d, s, sstep, n) || dma_meets_tcm(d, t, dstep, n))) {
+        for (u32 i = 0; i < n; i++, s += sstep, t += dstep) {
+            u32 a = s, b = t;
+            const u32 v = !dma_place(d, a) ? 0 : word ? rd32(c, a) : rd16(c, a);
+            if (!dma_place(d, b)) continue;
+            if (word) wr32(c, b, v);
+            else wr16(c, b, (u16)v);
+        }
+    } else if (word && c.arm9 && dstep == 0 && (t >> 24) == 4 && (t & 0xffffff) >= 0x400 && (t & 0xffffff) < 0x440) {
         // into the geometry FIFO (games send their 3D this way, tens of thousands of words a frame): straight there
-        for (u32 i = 0; i < n; i++, s += sstep) gpu3d_fifo_push(rd32(c, s));
+        for (u32 i = 0; i < n;) {
+            const u32 k = sstep > 0 ? std::min(n - i, (0x1000 - (s & 0xffc)) / 4) : 1;
+            if (const u8 *p = c.pt[(s & ~3u) >> 12]; p && k > 1) gpu3d_fifo_run((const u32 *)(p + (s & 0xffc)), k), s += k * 4, i += k;
+            else gpu3d_fifo_push(rd32(c, s)), s += sstep, i++;
+        }
         c.writes += n;
+    } else if (n >= 8 && sstep > 0 && dstep > 0 && dma_copy(c, s & ~(unit - 1), t & ~(unit - 1), n * unit)) {
+        c.writes += n, s += n * unit, t += n * unit;
     } else if (word) {
         for (u32 i = 0; i < n; i++, s += sstep, t += dstep) wr32(c, t, rd32(c, s));
     } else {
@@ -228,6 +295,11 @@ void dma_trigger(Cpu &c, int mode) {
         const u32 mm = c.arm9 ? (m.cnt >> 27) & 7 : ((m.cnt >> 28) & 3);
         if ((int)mm == mode) dma_run(c, ch);
     }
+    if (d.dsi) {  // (and the new ones, by their own numbers)
+        static const u8 k_new[8] = {0xff, 6, 7, 8, 9, 4, 0xff, 0x0a};
+        if (c.arm9 && mode == 7) dsi_geometry(d);
+        else ndma_start(c, c.arm9 ? k_new[mode & 7] : mode == 1 ? 6 : 4);
+    }
 }
 
 // ---------------------------------------------------------------- timers
@@ -237,6 +309,7 @@ void timers_catch_up(Cpu &c) {
     Timer *tm = c.arm9 ? c.ds->tm9 : c.ds->tm7;
     const u64 now = c.cycles;
     u32 overflows_prev = 0;
+    u64 next = ~0ull;
     for (int i = 0; i < 4; i++) {
         Timer &t = tm[i];
         u32 overflows = 0;
@@ -264,7 +337,13 @@ void timers_catch_up(Cpu &c) {
             if (overflows && (t.ctrl & 0x40)) raise_irq(c, 3 + i);
         }
         overflows_prev = overflows;
+        // (one that counts another's overflows changes only with it. One whose overflows nobody is told of can wait to be read)
+        if ((!i || !(t.ctrl & 4)) && ((t.ctrl & 0x40) || (i < 3 && (tm[i + 1].ctrl & 0x84) == 0x84))) {
+            const int sh = PRESCALE[t.ctrl & 3];
+            next = std::min(next, ((now >> sh) + (0x10000 - t.counter)) << sh);
+        }
     }
+    c.timers_at = next;
 }
 
 u16 timer_read(Cpu &c, int i) {
@@ -278,27 +357,48 @@ void timer_write(Cpu &c, int i, u16 ctrl) {
     if (!(t.ctrl & 0x80) && (ctrl & 0x80)) t.counter = t.reload;
     t.ctrl = ctrl & 0xc7;
     t.last = c.cycles;
+    c.timers_at = 0;  // (worked out again at the slice's end)
 }
 
 // ---------------------------------------------------------------- the frame
-static void run_slice(Ds &d, s64 cycles) {
-    if (__builtin_expect(gpu3d_stalled(), 0)) d.c9.cycles += cycles;
-    else {
-        d.c9.budget += cycles;
-        PROF(0);
-        cpu_run(d.c9);
-    }
-    d.c7.budget += cycles;
-    { PROF(1); cpu_run(d.c7); }
-    timers_catch_up(d.c9);
-    timers_catch_up(d.c7);
+static inline bool asleep(const Cpu &c) { return c.idle || (c.halted && !irq_pending(c)); }
+static inline void run_cpu(Cpu &c, s64 cycles) {
+    c.budget += cycles;
+    if (!asleep(c)) cpu_run(c);
+    else if (c.idle || c.budget > 0) c.cycles += c.budget, c.budget = 0;
 }
-
+// The two processors go in turns of 64 cycles, so that each sees soon what the other did. While both are asleep nothing happens until a timer,
+// the wireless chip or the line's next event: all of it is one turn. While only the ARM7 is (most of a frame), the ARM9's turn is as long,
+// and ends at once if it wakes the ARM7 (raise_irq) or fills the geometry's queue (gpu3d_write)
+static const s64 SLICE = 64;
+static inline s64 turn(const Ds &d, s64 cycles, bool stalled) {  // whole turns, to the one where something happens
+    s64 n = (s64)std::min(std::min(d.wifi_next, d.dsi_next) - d.sys_cycles, (u64)cycles);
+    const u64 c9 = d.c9.cycles + (stalled ? 0 : d.c9.budget), c7 = d.c7.cycles + d.c7.budget;
+    if (d.c9.timers_at < c9 + (u64)n) n = (s64)(d.c9.timers_at - c9);
+    if (d.c7.timers_at < c7 + (u64)n) n = std::min(n, (s64)(d.c7.timers_at - c7));
+    return n <= SLICE ? std::min(SLICE, cycles) : std::min((n + SLICE - 1) / SLICE * SLICE, cycles);
+}
 static void run_cycles(Ds &d, s64 cycles) {
-    const s64 SLICE = 64;
     while (cycles > 0) {
-        const s64 n = cycles < SLICE ? cycles : SLICE;
-        run_slice(d, n);
+        const bool stalled = gpu3d_stalled(), sleeps = asleep(d.c7);
+        s64 n = std::min(cycles, SLICE), nap = 0;
+        if (sleeps && (stalled || d.c9.jc.on || asleep(d.c9))) n = turn(d, cycles, stalled);
+        if (__builtin_expect(stalled, 0)) d.c9.cycles += n;
+        else {
+            PROF(0);
+            const bool alone = n > SLICE && !asleep(d.c9);
+            d.long9 = alone, d.cut = false, d.cut_left = 0;
+            run_cpu(d.c9, n);
+            d.long9 = d.cut = false;
+            if (alone) n -= d.cut_left, nap = std::max<s64>(n - SLICE, 0);
+        }
+        if (nap) d.c7.cycles += nap;  // (asleep until what woke it)
+        { PROF(1); run_cpu(d.c7, n - nap); }
+        if (d.c9.cycles >= d.c9.timers_at) timers_catch_up(d.c9);
+        if (d.c7.cycles >= d.c7.timers_at) timers_catch_up(d.c7);
+        d.sys_cycles += (u64)n;
+        if (d.sys_cycles >= d.wifi_next) wifi_run(d);
+        if (d.sys_cycles >= d.dsi_next) dsi_run(d);
         cycles -= n;
     }
 }
@@ -322,6 +422,7 @@ static void line_start(Ds &d) {
         PROF(3);
         gpu3d_vblank(d);
     }
+    if (d.vcount == 214) gpu3d_late(d);
     if (d.vcount == 0) {
         // display start: DMA mode 3 (ARM9)
         dma_trigger(d.c9, 3);
@@ -361,6 +462,7 @@ void run_frame(Ds &d) {
     }
     d.frame++;
     d.fb_ready = true;
+    if (d.dsi && d.dsi->again) dsi_again(d);
 }
 
 // The recompiled ARM9 keeps the time (recomp.cpp): the rest of the machine is brought up to it, a slice at a time
@@ -383,9 +485,12 @@ void sys_advance(Ds &d, s64 cycles) {
 #else
         { PROF(1); cpu_run(d.c7); }
 #endif
-        timers_catch_up(d.c9);
-        timers_catch_up(d.c7);
+        if (d.c9.cycles >= d.c9.timers_at) timers_catch_up(d.c9);
+        if (d.c7.cycles >= d.c7.timers_at) timers_catch_up(d.c7);
         d.sys_pos += (int)n;
+        d.sys_cycles += (u64)n;
+        if (d.sys_cycles >= d.wifi_next) wifi_run(d);
+        if (d.sys_cycles >= d.dsi_next) dsi_run(d);
         cycles -= n;
         if (d.sys_pos == 1536) hblank(d);
         if (d.sys_pos == 2130) {

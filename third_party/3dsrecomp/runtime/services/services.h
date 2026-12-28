@@ -1,5 +1,6 @@
 // Cross-service hooks.
 #pragma once
+#include <atomic>
 #include <array>
 #include <vector>
 
@@ -51,6 +52,7 @@ struct FramebufferInfo {
 };
 FramebufferInfo gsp_framebuffer(int screen);  // what the LCD shows (any thread)
 void gsp_vblank();                             // (host thread, lock not held) VBlank interrupts
+bool gsp_frame_late(bool *works);              // (the same thread, before it) a game of 60 frames whose next one isn't done; works: it is at it
 bool ro_code_at(u32 addr);                     // (any thread) is this address in a CRO module's slot (ldr:ro)
 u32 gsp_swaps(int screen);                     // (any thread) the VBlanks at which that screen changed buffer, so far
 void gsp_process_gx();                         // (GPU/host thread) run queued GX commands
@@ -68,6 +70,9 @@ void gsp_cache_op(u32 vaddr, u32 size, bool cpu_will_read);  // the game flushed
 void register_y2r();
 void register_cam();
 bool gsp_gx_pending();
+void gsp_describe();
+int gsp_pace();                                // (the same thread as gsp_vblank) the last VBlank: 0 not a game of 60 frames, 1 it had a new picture, 2 none
+extern std::atomic<bool> gx_break;             // the GPU's thread stops before the next command, for the frontend to use it (it says when to go on)
 struct GxStats { u64 cmdlists, gpu_ns, transfers; };
 extern GxStats gx_stats;
 // hid

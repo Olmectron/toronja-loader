@@ -38,3 +38,6 @@ gob, as the texture unit reads them (`third_party/deko3d/README-3ds-nx.md`).
 
 `Swapchain` (`source/ampere/dk_swapchain.cpp`, `3ds-nx patch 4`) asks the display for a free slot of the layer before each present and
 before taking the last image off, as libounce's `cpu_window.c` does. 0.5.1 gives every image a fixed slot and never asks.
+
+`drako3d_next_beat` (the same file, `3ds-nx patch 5`) returns as the display takes the next picture, at one of its VBlanks: nothing else
+tells a program of the console's when they come.

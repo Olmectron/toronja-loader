@@ -162,6 +162,36 @@ inline std::string separable_vs(std::string s) {
     return s;
 }
 
+// A filter of port/filters made a fragment shader for a 3DS screen (gl_present): the screen as the GPU drew it, upright, in uNow, at the
+// 3DS's own size in uSmall, and the picture before in uBefore (their rows go up). uA: the screen's size and how many of the window's
+// pixels one of its is; uR: how much larger uNow is, the picture's number
+inline std::string filter_fs(const std::string &text) {
+    return R"(#version 430
+layout(location = 0) in vec2 vUv;
+layout(location = 0) out vec4 FragColor;
+layout(binding = 0) uniform sampler2D uNow;
+layout(binding = 1) uniform sampler2D uSmall;
+layout(binding = 2) uniform sampler2D uBefore;
+layout(std140, binding = 2) uniform Fsr { vec4 uA; ivec4 uQ; vec4 uR; vec4 uB; };
+#define PICTURE (uA.xy)
+#define SCALE (uA.zw)
+#define FRAME (uR.y)
+vec3 soft(vec2 p) { vec2 q = p / PICTURE; return textureLod(uNow, vec2(q.x, 1.0 - q.y), 0.0).rgb; }
+vec3 softer(vec2 p) { vec2 q = p / PICTURE; return textureLod(uSmall, vec2(q.x, 1.0 - q.y), 0.0).rgb; }
+vec3 pixel(vec2 p) { return softer(floor(p) + 0.5); }
+vec3 before(vec2 p) { vec2 q = (floor(p) + 0.5) / PICTURE; return textureLod(uBefore, vec2(q.x, 1.0 - q.y), 0.0).rgb; }
+vec3 sharp(vec2 p) {
+    if (uR.x > 1.5) return soft(p);
+    vec2 cell = floor(p), d = p - cell - 0.5, flat_part = max(0.5 - 0.5 / SCALE, 0.0);
+    return soft(cell + clamp((d - clamp(d, -flat_part, flat_part)) * SCALE, -0.5, 0.5) + 0.5);
+}
+float bright(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+)" + text + R"(
+// (a screen shown at about its own size has no room for a filter's dots and lines: they would only change its colours)
+void main() { FragColor = vec4(min(uA.z, uA.w) < 1.5 ? soft(vUv * PICTURE) : filter_at(vUv * PICTURE), 1.0); }
+)";
+}
+
 inline const char *const present_vs = R"(#version 430
 layout(location = 0) out vec2 vUv;
 void main() {
@@ -182,30 +212,42 @@ void main() {
     gl_Position = vec4(p, 0.0, 1.0);
 }
 )";
+// A screen's pixels put in the window's, whatever the two sizes: each of the window's is the mean of what it covers of the picture
+// (read with a linear sampler, 1 to 3 places a side). One for one it is the picture itself; enlarged, its pixels keep hard edges, mixed
+// only where one falls across two of the window's; reduced, none is left out. (Until 2026-12-23 one of them was taken and the rest
+// skipped: a picture drawn larger than its place in the window looked no better for it.)
+#define BOX_FILTER R"(vec2 box_at(vec2 c, vec2 f) { vec2 to = c + f * 0.5, b = floor(to); return b - 0.5 + min((to - b) / f, vec2(1.0)); }
+vec3 box_read(sampler2D t, vec2 c, vec2 lo, vec2 hi) {
+    vec2 f = max(fwidth(c), vec2(1e-4)), n = clamp(ceil(f - 0.01), vec2(1.0), vec2(3.0)), g = f / n, size = vec2(textureSize(t, 0));
+    vec3 sum = vec3(0.0);
+    for (float y = 0.5; y < n.y; y += 1.0)
+        for (float x = 0.5; x < n.x; x += 1.0) sum += textureLod(t, clamp(box_at(c - f * 0.5 + vec2(x, y) * g, g), lo, hi) / size, 0.0).rgb;
+    return sum / (n.x * n.y);
+}
+)"
 inline const char *const present_fs_gpu = R"(#version 430
 layout(location = 0) in vec2 vUv;
 layout(location = 0) out vec4 FragColor;
 layout(binding = 0) uniform sampler2D uTex;
-// out_w, out_h, flip, screen width (lines shown); the image's scale; the pixel and the line the screen starts at in the image
+)" BOX_FILTER R"(// out_w, out_h, flip, screen width (lines shown); the image's scale; the pixel and the line the screen starts at in the image
 layout(std140, binding = 2) uniform Present { ivec4 uP; int uS; int uX; int uL; };
 void main() {
     float fx = vUv.x * float(uP.w) + float(uL), fy = vUv.y * 240.0;  // the screen's pixel, in fractions (a line shows 240 pixels)
     float col = float(uX + 240) - fy;
     float y = uP.z != 0 ? float(uP.y) - fx : fx;
-    float row = float(uP.y) - y;
-    ivec2 t = clamp(ivec2(vec2(col, row) * float(uS)), ivec2(0), ivec2(uP.x, uP.y) * uS - 1);
-    FragColor = vec4(texelFetch(uTex, t, 0).rgb, 1.0);
+    float row = float(uP.y) - y, s = float(uS);
+    vec2 lo = vec2(float(uX), float(uP.z != 0 ? uL : uP.y - uL - uP.w));  // the screen's own part of the image: nothing beside it is read
+    lo = max(lo, vec2(0.0));
+    vec2 hi = min(lo + vec2(240.0, float(uP.w)), vec2(uP.xy));
+    FragColor = vec4(box_read(uTex, vec2(col, row) * s, lo * s + 0.5, hi * s - 0.5), 1.0);
 }
 )";
 inline const char *const present_fs_cpu = R"(#version 430
 layout(location = 0) in vec2 vUv;
 layout(location = 0) out vec4 FragColor;
 layout(binding = 0) uniform sampler2D uTex;
-layout(std140, binding = 2) uniform Present { ivec4 uP; int uS; };  // width, 240
-void main() {
-    ivec2 p = clamp(ivec2(vUv * vec2(uP.xy)), ivec2(0), uP.xy - 1);
-    FragColor = vec4(texelFetch(uTex, p, 0).rgb, 1.0);
-}
+)" BOX_FILTER R"(layout(std140, binding = 2) uniform Present { ivec4 uP; int uS; };  // width, 240
+void main() { FragColor = vec4(box_read(uTex, vUv * vec2(uP.xy), vec2(0.5), vec2(uP.xy) - 0.5), 1.0); }
 )";
 // A screen enlarged by AMD's FidelityFX Super Resolution 1 (its edge-adaptive upscale, EASU, then its sharpening, RCAS), written here as
 // two fragment shaders, and a lighter one of a single pass. FSR 1: Copyright (c) 2021 Advanced Micro Devices, Inc., MIT licence
@@ -341,12 +383,19 @@ void main() {
     FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }
 )";
-// the frontend's menu and frame rate: a 1280x720 picture
+// the frontend's menu and frame rate: a 1280x720 picture, enlarged to the window's size as the screens are (box_at). What comes out has
+// its colour multiplied by its opacity already, or the clear pixels beside a letter, which are black, would darken its edge
 inline const char *const overlay_fs = R"(#version 430
 layout(location = 0) in vec2 vUv;
 layout(location = 0) out vec4 FragColor;
 layout(binding = 0) uniform sampler2D uTex;
-void main() { FragColor = texelFetch(uTex, clamp(ivec2(vUv * vec2(1280.0, 720.0)), ivec2(0), ivec2(1279, 719)), 0); }
+vec4 px(ivec2 p) { vec4 c = texelFetch(uTex, clamp(p, ivec2(0), ivec2(1279, 719)), 0); return vec4(c.rgb * c.a, c.a); }
+void main() {
+    vec2 c = vUv * vec2(1280.0, 720.0), f = clamp(fwidth(c), vec2(1e-4), vec2(1.0)), to = c + f * 0.5, b = floor(to);
+    vec2 s = b - 1.0 + min((to - b) / f, vec2(1.0)), i = floor(s + 0.001), t = clamp(s - i, vec2(0.0), vec2(1.0));
+    ivec2 p = ivec2(i);
+    FragColor = mix(mix(px(p), px(p + ivec2(1, 0)), t.x), mix(px(p + ivec2(0, 1)), px(p + ivec2(1, 1)), t.x), t.y);
+}
 )";
 // a D24S8 depth target as the RGBA8 texture its memory reads as (depth_colour_update): the depth's three bytes, then the stencil
 inline const char *const depth_colour_fs = R"(#version 430

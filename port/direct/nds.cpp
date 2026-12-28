@@ -1,4 +1,5 @@
 #include "nds.h"
+#include "../readable.h"
 
 #include <dirent.h>
 #include <strings.h>
@@ -59,11 +60,17 @@ bool read_nds(const std::string &path, NdsGame &g) {
     g = {path, path.substr(cut, path.size() - cut - 4), "", {}};
     FILE *const f = fopen(path.c_str(), "rb");
     if (!f) return false;
-    u8 h[0x200], b[0x840];
-    const bool good = fread(h, 1, sizeof h, f) == sizeof h;
-    const u32 at = good ? h[0x68] | h[0x69] << 8 | h[0x6A] << 16 | (u32)h[0x6B] << 24 : 0;
-    const bool banner = at && !fseeko(f, (off_t)at, SEEK_SET) && fread(b, 1, sizeof b, f) == sizeof b;
+    const bool good = read_nds([f](u64 at, void *to, size_t n) { return !fseeko(f, (off_t)at, SEEK_SET) && fread(to, 1, n, f) == n; }, g);
     fclose(f);
+    return good;
+}
+
+bool read_nds(const std::function<bool(u64 at, void *to, size_t n)> &read, NdsGame &g) {
+    u8 h[0x200], b[0x840];
+    const bool good = read(0, h, sizeof h);
+    const u32 at = good ? h[0x68] | h[0x69] << 8 | h[0x6A] << 16 | (u32)h[0x6B] << 24 : 0;
+    const bool banner = at && read(at, b, sizeof b);
+    for (int k = 0; k < 4 && good && isalnum(h[0x0C + k]); k++) g.code += (char)h[0x0C + k];
     if (!banner || !(b[0] | b[1] << 8)) return good;
     // the icon: 4x4 tiles of 8x8, four bits a pixel, the first of its 16 colours clear
     g.icon.assign(32 * 32, 0);
@@ -82,10 +89,11 @@ bool read_nds(const std::string &path, NdsGame &g) {
         l.erase(0, std::min(l.find_first_not_of(' '), l.size()));
     }
     lines.erase(std::remove(lines.begin(), lines.end(), ""), lines.end());
-    if (lines.size() > 1) g.maker = lines.back(), lines.pop_back();
-    if (lines.empty()) return true;
-    g.name.clear();
-    for (const std::string &l : lines) g.name += (g.name.empty() ? "" : " ") + l;
+    if (lines.size() > 1) g.by = g.maker = lines.back(), lines.pop_back();
+    std::string name;
+    for (const std::string &l : lines) name += (name.empty() ? "" : " ") + l;
+    if (readable(name)) g.name = name;
+    if (!readable(g.by)) g.by.clear(), g.maker.clear();
     return true;
 }
 

@@ -19,8 +19,15 @@ struct Header {
     uint64_t table_at;         // the Table below
     uint64_t code_size, code_hash;  // of the code.bin it was made from (FNV-1a, 64 bits)
     uint32_t translator;       // translator::k_translator when port/translator made it, 0 from make_module.py
+#ifdef TRANSLATOR_X64
+    uint64_t unwind_at;        // two of Windows' RUNTIME_FUNCTION
+#endif
 };
-constexpr uint32_t k_version = 1;
+#ifdef TRANSLATOR_X64
+constexpr uint32_t k_version = 101, k_imports = 6;  // x86-64 code
+#else
+constexpr uint32_t k_version = 1, k_imports = 5;
+#endif
 
 inline uint64_t fnv(const uint8_t *p, size_t n, uint64_t h = 0xcbf29ce484222325ull) {
     for (size_t k = 0; k < n; k++) h = (h ^ p[k]) * 0x100000001b3ull;
@@ -30,7 +37,7 @@ inline uint64_t fnv(const uint8_t *p, size_t n, uint64_t h = 0xcbf29ce484222325u
 // what the two sides give each other, inside the image (make_module.py's stubs)
 struct Table {
     const void *entries, *entry_count, *cros, *cro_count, *classes, *class_count, *has_static_module;  // the module's; null: it has none
-    void *imports[5];       // the runtime's rt_dispatch, rt_svc, rt_preempt, rt_undefined, rt_jmp_tail
+    void *imports[k_imports];  // the runtime's rt_dispatch, rt_svc, rt_preempt, rt_undefined, rt_jmp_tail; and rt_step (x86-64)
     uint64_t got_mem_at, got_flag_at;  // where the module keeps the addresses of g_mem and rt_preempt_flag: the runtime's go there
 };
 

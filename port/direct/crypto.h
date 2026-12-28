@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <cstring>
 
-#ifdef __SWITCH__
+#if defined(__SWITCH__) && !defined(TORONJA_DESKTOP)
 #include <switch.h>
 #endif
 
@@ -32,7 +32,7 @@ public:
     Hash end();
 
 private:
-#ifdef __SWITCH__
+#if defined(__SWITCH__) && !defined(TORONJA_DESKTOP)
     Sha256Context c;
 #else
     void block(const u8 *p);
@@ -51,7 +51,7 @@ void aes_cbc_decrypt(const Key &k, const Key &iv, u8 *p, size_t n);
 void aes_encrypt(const Key &k, u8 *p, size_t n);  // whole blocks, each alone
 bool crypto_works();  // the standard's own examples come out right
 
-#ifndef __SWITCH__
+#if !defined(__SWITCH__) || defined(TORONJA_DESKTOP)
 void aes_cbc_encrypt(const Key &k, const Key &iv, u8 *p, size_t n);  // (the tests')
 #endif
 

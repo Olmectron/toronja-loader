@@ -1,6 +1,9 @@
 #include <chrono>
 // The PC runner: a DS game headless, its screens written to pictures at chosen frames, for working on the runtime
 #include "../ds.h"
+#include "../core.h"
+#include "../second.h"
+#include "../wifi_here.h"
 #include "sampler.h"
 
 #include <stdio.h>
@@ -15,7 +18,22 @@
 
 using namespace ds;
 
+#ifdef DS_NET  // (with port/desktop/localplay_win.cpp: several of these on one PC play together; DS_MAC=n, a different one for each)
+#include <stdarg.h>
+namespace localplay { void set_mode(int mode); }
+void rt_log(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+}
+#endif
+
 // DS_HASH=file: 8 bytes for each frame's two screens, to compare two builds picture by picture
+struct two {  // (two screens' pictures, as gpu2d_render takes them)
+    u32 *p[2];
+    two(u32 (*s)[256 * 192]) : p{s[0], s[1]} {}
+};
 static FILE *hashes;
 static void hash_frame(const Ds &d) {
     if (!hashes) return;
@@ -23,7 +41,8 @@ static void hash_frame(const Ds &d) {
     static const bool codes = getenv("DS_HASH2") != nullptr;  // (how the 3D takes part in each pixel, for a GPU to mix: too)
     if (codes) {
         static u32 scr[2][256 * 192], aux[2][256 * 192];
-        gpu2d_render(*d.f2d, scr, aux);
+        u32 *const o[2] = {scr[0], scr[1]}, *const x[2] = {aux[0], aux[1]};
+        gpu2d_render(*d.f2d, o, x);
         for (int s = 0; s < 2; s++)
             for (int i = 0; i < 256 * 192; i++) {
                 h = (h ^ scr[s][i]) * 0x100000001b3ull;
@@ -59,7 +78,7 @@ static void start_threads(Ds &d, std::vector<std::thread> &ts) {
             if (ending) return;
             gpu2d_capture(d);
             gpu3d_help();
-            gpu2d_render(*d.f2d, d.fb);
+            gpu2d_render(*d.f2d, two(d.fb).p);
             hash_frame(d);
             done2d.give();
             gpu3d_help();
@@ -73,6 +92,59 @@ static void start_threads(Ds &d, std::vector<std::thread> &ts) {
             done3d.give();
         }
     });
+}
+
+// DS_SEATS=2: two DSs with the same game in this program, as a console has them for two players (core.h, wifi_here.h; built with the runtime
+// twice, DS_SECOND). The second one's keys are those with "2:" before them, its pictures are s<frame>.ppm and its save save.p2.bin.
+// DS_SECOND_AT=600,900,1200: made at the first of these frames, put away at the next, and so on
+struct Second {
+    Ds *d = nullptr;
+    std::thread thread;
+    Sem job{0}, done{0};
+    double ms[2] = {}, both = 0;  // (each one's time, with what it waits for the other; and the picture's)
+    int frames = 0;
+};
+static Second two_ds;
+static double ms_since(std::chrono::steady_clock::time_point t) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); }
+static void run_seat(int seat, Ds &d) {
+    const auto t0 = std::chrono::steady_clock::now();
+    seat_frame(seat, d);
+    two_ds.ms[seat] += ms_since(t0);
+}
+static void second_starts(Ds &d) {
+    Second &s = two_ds;
+    const auto t0 = std::chrono::steady_clock::now();
+    s.d = second_open(d, d.save_path.substr(0, d.save_path.rfind('.')) + ".p2.bin");
+    if (!s.d) return;
+    fprintf(stderr, "[two] the second DS made in %.1f ms\n", ms_since(t0));
+    s.thread = std::thread([] {
+        for (;;) {
+            two_ds.job.take();
+            if (!two_ds.d) return;
+            run_seat(1, *two_ds.d);
+            two_ds.done.give();
+        }
+    });
+}
+static void second_ends() {
+    Second &s = two_ds;
+    Ds *const d = s.d;
+    s.d = nullptr, s.job.give(), s.thread.join();
+    second_close(d);
+    s.frames = 0, s.both = s.ms[0] = s.ms[1] = 0;
+}
+static void run_both(Ds &d) {
+    const auto t0 = std::chrono::steady_clock::now();
+    seats_begin();
+    two_ds.job.give();
+    run_seat(0, d);
+    two_ds.done.take();
+    two_ds.both += ms_since(t0);
+    if (++two_ds.frames < 300) return;
+    fprintf(stderr, "[two] frame %u: %.2f ms a picture (%.2f and %.2f); %s / %s\n", d.frame, two_ds.both / 300, two_ds.ms[0] / 300, two_ds.ms[1] / 300,
+            wifi_says(d).c_str(), core(1).wifi_says(*two_ds.d).c_str());
+    wifi_log(d), core(1).wifi_log(*two_ds.d);
+    two_ds.frames = 0, two_ds.both = two_ds.ms[0] = two_ds.ms[1] = 0;
 }
 
 namespace ds { extern u64 sp_hist[0x10000]; }
@@ -116,6 +188,7 @@ static LONG WINAPI on_crash(EXCEPTION_POINTERS *e) {
 }
 #endif
 
+static Ds first;
 int main(int argc, char **argv) {
 #ifdef _WIN32
     AddVectoredExceptionHandler(1, on_crash);
@@ -127,8 +200,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "dsrun <game.nds> [frames] [shot every n frames] [outdir]\n");
         return 1;
     }
-    static Ds d;
+    Ds &d = first;
     std::string err;
+    if (const char *k = getenv("DS_KEYS")) keys_folder = k;
     if (!load_rom(d, argv[1], &err)) {
         fprintf(stderr, "%s\n", err.c_str());
         return 1;
@@ -137,7 +211,14 @@ int main(int argc, char **argv) {
     const int every = argc > 3 ? atoi(argv[3]) : 30;
     const std::string out = argc > 4 ? argv[4] : ".";
     d.save_path = out + "/save.bin";
+    if (const char *l = getenv("DS_LOG")) d.log_level = atoi(l);
+#ifdef DS_NET
+    localplay::set_mode(2);
+    if (const char *m = getenv("DS_MAC")) d.mac[5] = (u8)atoi(m), d.nick[0] = (u16)('A' + atoi(m) % 26), d.nick[1] = 0;
+#endif
+    if (const char *l = getenv("DS_LOG")) d.log_level = atoi(l);
     reset(d);
+    if (getenv("DS_SEATS") && atoi(getenv("DS_SEATS")) == 2) second_starts(d);
     // DS_WAV=file: the sound, as a WAV (stereo, 16 bits, 32728 Hz)
     static FILE *wav = nullptr;
     static u32 wav_bytes = 0;
@@ -156,14 +237,15 @@ int main(int argc, char **argv) {
     recomp_init(d);
 #endif
     // keys: "frame:key:frames" (A B SELECT START RIGHT LEFT UP DOWN R L X Y, or T<x>,<y> to touch)
-    struct Press { int at, len, bit; int tx, ty; };
+    struct Press { int at, len, bit; int tx, ty; int seat; };
     std::vector<Press> presses;
     static const char *names[] = {"A", "B", "SELECT", "START", "RIGHT", "LEFT", "UP", "DOWN", "R", "L", "X", "Y"};
     for (int i = 5; i < argc; i++) {
         int at = 0, len = 0;
         char key[32] = {};
-        if (sscanf(argv[i], "%d:%31[^:]:%d", &at, key, &len) != 3) continue;
-        Press p{at, len, -1, 0, 0};
+        const int seat = !strncmp(argv[i], "2:", 2) && strchr(argv[i] + 2, ':') != strrchr(argv[i], ':');
+        if (sscanf(argv[i] + 2 * seat, "%d:%31[^:]:%d", &at, key, &len) != 3) continue;
+        Press p{at, len, -1, 0, 0, seat};
         if (key[0] == 'T') {
             sscanf(key + 1, "%d,%d", &p.tx, &p.ty);
             p.bit = 100;
@@ -180,9 +262,20 @@ int main(int argc, char **argv) {
     static std::vector<std::thread> workers;
     const bool threaded = getenv("DS_THREADS") != nullptr;
     if (threaded) start_threads(d, workers);
+    // DS_SHOTS=1: only the frames that are written are drawn (what a game captures is always taken): twice as fast, to go through many games
+    static bool wanted = true;
+    const bool shots = !threaded && every && getenv("DS_SHOTS");
+    if (shots) {
+        d.frame2d_wait = [](void *) {};
+        d.frame2d_ready = [](void *) {
+            gpu2d_capture(d);
+            if (wanted) gpu2d_render(*d.f2d, two(d.fb).p);
+        };
+    }
     const bool gpu_way = getenv("DS_GPU3D") != nullptr;  // as on the console: the 3D left to a GPU (not drawn here: its pixels are clear)
     for (int f = 1; f <= frames; f++) {
         d.cpu3d = !gpu_way;
+        wanted = !shots || (f + 1) % every < 2;
         if (calls7.size() > 500000) {
             std::sort(calls7.begin(), calls7.end());
             calls7.erase(std::unique(calls7.begin(), calls7.end()), calls7.end());
@@ -199,23 +292,88 @@ int main(int argc, char **argv) {
             if (FILE *o = fopen((dir + "/wram7.bin").c_str(), "wb")) fwrite(d.wram7, 1, 0x10000, o), fclose(o);
             if (FILE *o = fopen((dir + "/swram.bin").c_str(), "wb")) fwrite(d.swram, 1, 0x8000, o), fclose(o);
         }
-        u16 keys = 0x3ff;
-        u8 ext = 0x7f;
-        d.touching = false;
-        for (const Press &p : presses) {
-            if (f < p.at || f >= p.at + p.len) continue;
-            if (p.bit == 100) d.touching = true, d.touch_x = (u16)p.tx, d.touch_y = (u16)p.ty;
-            else if (p.bit < 10) keys &= (u16)~(1u << p.bit);
-            else ext &= (u8)~(1u << (p.bit - 10));
+        if (static const char *at = getenv("DS_SECOND_AT"); at && *at && (u32)f == strtoul(at, nullptr, 10)) {
+            two_ds.d ? second_ends() : second_starts(d);
+            at = strchr(at, ',') ? strchr(at, ',') + 1 : nullptr;
         }
-        d.keyinput = keys;
-        d.extkeyin = ext;
+        for (int seat = 0; seat < (two_ds.d ? 2 : 1); seat++) {
+            Ds &d = seat ? *two_ds.d : ::first;
+            u16 keys = 0x3ff;
+            u8 ext = 0x7f;
+            d.touching = false;
+            for (const Press &p : presses) {
+                if (p.seat != seat || f < p.at || f >= p.at + p.len) continue;
+                if (p.bit == 100) d.touching = true, d.touch_x = (u16)p.tx, d.touch_y = (u16)p.ty;
+                else if (p.bit < 10) keys &= (u16)~(1u << p.bit);
+                else ext &= (u8)~(1u << (p.bit - 10));
+            }
+            d.keyinput = keys;
+            d.extkeyin = ext;
+            d.cpu3d = !gpu_way;
+        }
 #ifdef DS_RECOMP
         recomp_frame(d);
 #else
-        run_frame(d);
+        if (two_ds.d) run_both(d);
+        else run_frame(d);
 #endif
         if (!threaded) hash_frame(d);
+        // DS_F2D=every,folder: each of those frames as the 2D takes it (Frame2D), in a file, for port/ds/pc/bench2d.cpp
+        if (static const char *const fd = getenv("DS_F2D"); fd && strchr(fd, ',') && f % std::max(1, atoi(fd)) == 0) {
+            char name[512];
+            snprintf(name, sizeof name, "%s/%05d.f2d", strchr(fd, ',') + 1, f);
+            if (FILE *o = fopen(name, "wb")) {
+                const bool deep = d.f2d->deep3d;
+                if (const Frame3D *g = d.f2d->has3d ? gpu3d_snapshot(d.f2d->serial3d) : nullptr) d.f2d->deep3d = g->deep;
+                fwrite(d.f2d, sizeof *d.f2d, 1, o), fclose(o);
+                d.f2d->deep3d = deep;
+            }
+        }
+        // DS_TMORE=from,to,x,y,kind (1 remembered, 2 a scene): the 2D's time for those frames as they are and with more of the game past the top screen's edges
+        // (Frame2D::around), and a sum of those pictures, to compare two builds. With DS_TWO=1 they are drawn by two threads
+        if (static const char *const tm = getenv("DS_TMORE"); tm) {
+            static int from, to, ax, ay, rem;
+            static bool read = sscanf(tm, "%d,%d,%d,%d,%d", &from, &to, &ax, &ay, &rem) == 5;
+            static u32 o[2][k_most_px], x[2][k_most_px];
+            static double ms[2];
+            static u64 h = 0xcbf29ce484222325ull;
+            u32 *const op[2] = {o[0], o[1]}, *const xp[2] = {x[0], x[1]};
+            if (read && f <= to) {  // (from the start: what is remembered is)
+                Frame2D &g = *d.f2d;
+                for (int k = 0; k < 2; k++) {
+                    g.around[0] = k ? Around{ax, ay} : Around{}, g.around[1] = {}, g.remember = k && rem == 1;
+                    if (rem == 2 && g.has3d) g.gpu3d = true, g.deep3d = k, gpu3d_see_through(g.see3d, g.span3d);  // (as with a GPU that draws the 3D, and a scene)
+                    const auto t0 = std::chrono::steady_clock::now();
+                    if (getenv("DS_TWO")) {
+                        static Share2D all;
+                        all.begin(g, op, xp);
+                        std::thread other([] { all.work(false); });
+                        all.work(true), other.join(), all.end();
+                    } else gpu2d_render(g, op, xp);
+                    if (f > from) ms[k] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / (to - from);
+                }
+                for (int i = 0; i < g.around[0].w() * g.around[0].h(); i++) h = (h ^ o[0][i]) * 0x100000001b3ull;
+                g.around[0] = {}, g.remember = g.deep3d = false;
+                if (rem == 2) g.gpu3d = false;
+                if (f == to) fprintf(stderr, "[tmore] 2D %.2f ms a frame, with more %.2f ms; sum %016llx\n", ms[0], ms[1], (unsigned long long)h);
+            }
+        }
+#ifdef DS_NET
+        {  // (no faster than a DS: the others are paced by their own clocks)
+            static auto t0 = std::chrono::steady_clock::now();
+            static auto shown = t0;
+            static const int fast = getenv("DS_FAST") ? atoi(getenv("DS_FAST")) : 0;  // (that many frames as fast as they go)
+            if (f == fast) t0 = std::chrono::steady_clock::now() - std::chrono::microseconds((u64)f * 16715);
+            static const bool free = getenv("DS_FREE");  // (and all of them, to see how many there could be)
+            if (f > fast && !free) std::this_thread::sleep_until(t0 + std::chrono::microseconds((u64)f * 16715));
+            if (f % 300 == 0) {
+                const auto t = std::chrono::steady_clock::now();
+                fprintf(stderr, "[net] frame %d: %.1f fps; %s\n", f, 300 / std::chrono::duration<double>(t - shown).count(), wifi_says(d).c_str());
+                shown = t;
+                wifi_log(d);
+            }
+        }
+#endif
 #ifdef DS_PROF
         if (getenv("DS_PROFLOG") && f % 60 == 0) {  // each second's times, and whether the game is capturing its 3D
             static double was[8];
@@ -251,6 +409,10 @@ int main(int argc, char **argv) {
             char p[512];
             snprintf(p, sizeof p, "%s/f%04d.ppm", out.c_str(), f);
             write_ppm(p, d.fb[0], d.fb[1]);
+            if (two_ds.d) {
+                snprintf(p, sizeof p, "%s/s%04d.ppm", out.c_str(), f);
+                write_ppm(p, two_ds.d->fb[0], two_ds.d->fb[1]);
+            }
             if (getenv("DS_LINEIO")) {  // each line's BG scroll and control (engine A), to see per-line effects
                 snprintf(p, sizeof p, "%s/f%04d_lines.txt", out.c_str(), f);
                 if (FILE *t = fopen(p, "w")) {
@@ -268,7 +430,7 @@ int main(int argc, char **argv) {
             if (getenv("DS_MIXCHECK") && d.f2d->has3d) {
                 // the GPU's mix (screen_fsh.glsl) done here with the picture's own 3D for X: it should give the 2D's own result
                 static u32 scr[2][256 * 192], aux[2][256 * 192];
-                gpu2d_render(*d.f2d, scr, aux);
+                gpu2d_render(*d.f2d, two(scr).p, two(aux).p);
                 int coded = 0, off = 0, worst = 0;
                 for (int s = 0; s < 2; s++)
                     for (int i = 0; i < 256 * 192; i++) {
@@ -302,7 +464,7 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "[mix] %s: %d pixels mixed again, %d off by more than 12 (worst %d)\n", p, coded, off, worst);
             }
             if (getenv("DS_T2D") && d.f2d->has3d) {
-                // engine A's time, the CPU's 3D way and the GPU's (each 20 times)
+                // the 2D's time, the CPU's 3D way and the GPU's (each 20 times)
                 static u32 o[2][256 * 192], ax[2][256 * 192];
                 static Frame2D g;
                 g = *d.f2d;
@@ -311,12 +473,12 @@ int main(int argc, char **argv) {
                     g.gpu3d = k == 1;
                     if (k) gpu3d_see_through(g.see3d, g.span3d);
                     const auto t0 = std::chrono::steady_clock::now();
-                    for (int r = 0; r < 20; r++) gpu2d_render_engine(g, true, o, ax);
+                    for (int r = 0; r < 20; r++) gpu2d_render(g, two(o).p, two(ax).p);
                     ms[k] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 20;
                 }
                 int see = 0;
                 for (int i = 0; i < 192; i++) see += g.see3d[i];
-                fprintf(stderr, "[t2d] %s: engine A %.2f ms the CPU's way, %.2f ms the GPU's; %d lines see-through; BLDCNT %04x\n", p, ms[0], ms[1], see,
+                fprintf(stderr, "[t2d] %s: the 2D %.2f ms the CPU's way, %.2f ms the GPU's; %d lines see-through; BLDCNT %04x\n", p, ms[0], ms[1], see,
                         (unsigned)(d.f2d->io[96][0][0x50] | d.f2d->io[96][0][0x51] << 8));
             }
             if (getenv("DS_MIXCHECK2") && d.f2d->has3d) {
@@ -324,7 +486,7 @@ int main(int argc, char **argv) {
                 // screen_fsh.glsl does with this picture's own 3D for the GPU's: it should give the 2D's own result with the 3D
                 static u32 ref[2][256 * 192], scr[2][256 * 192], aux[2][256 * 192];
                 static Frame2D g;
-                gpu2d_render(*d.f2d, ref, nullptr);
+                gpu2d_render(*d.f2d, two(ref).p, nullptr);
                 g = *d.f2d;
                 g.gpu3d = true;
                 gpu3d_see_through(g.see3d, g.span3d);
@@ -335,7 +497,7 @@ int main(int argc, char **argv) {
                     if (al > 0 && ((i & 255) < g.span3d[i / 256][0] || (i & 255) > g.span3d[i / 256][1])) missed++, fprintf(stderr, "[mix2] 3D at %d,%d (alpha %u, colour %06x) outside %d-%d\n", i & 255, i / 256, al, g.fb3d[i] & 0xffffff, g.span3d[i / 256][0], g.span3d[i / 256][1]);
                 }
                 if (missed) fprintf(stderr, "[mix2] %d see-through 3D pixels on lines not marked\n", missed);
-                gpu2d_render(g, scr, aux);
+                gpu2d_render(g, two(scr).p, two(aux).p);
                 int off = 0, worst = 0, coded = 0;
                 for (int sc = 0; sc < 2; sc++)
                     for (int i = 0; i < 256 * 192; i++) {
@@ -396,6 +558,8 @@ int main(int argc, char **argv) {
         for (std::thread &w : workers) w.join();
     }
     if (hashes) fclose(hashes);
+    if (two_ds.d) second_ends();
+    wifi_quit();
     save_flush(d);
     if (trace_dir) {
         for (int i = 0; i < 0x10000; i++)
@@ -431,7 +595,8 @@ int main(int argc, char **argv) {
             if (FILE *o = fopen(c->arm9 ? "view9.bin" : "view7.bin", "wb")) {  // 0x01ff8000-0x02400000, 0x027c0000-0x02800000, 0x03000000-0x03810000
                 for (u32 a = 0x01ff8000; a < 0x03810000; a += 0x1000) {
                     static const u8 none[0x1000] = {};
-                    fwrite(c->ptx[a >> 12] ? c->ptx[a >> 12] : none, 1, 0x1000, o);
+                    const u8 *page = c->pt[a >> 12] ? c->pt[a >> 12] : c->ptx[a >> 12];
+                    fwrite(page ? page : none, 1, 0x1000, o);
                 }
                 fclose(o);
             }

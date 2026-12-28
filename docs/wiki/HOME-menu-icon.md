@@ -8,11 +8,38 @@
 ## What it does
 
 *Install it in the HOME menu*, in a game's options (**X** on the game), makes a small title with the game's name and
-picture and installs it on the card. Opening it starts Toronja Loader with that game and the console's full memory,
-without holding R and without the Homebrew menu.
+picture and installs it on the card. It is there for the 3DS's games, the DS's, and the Game Boy, Color and Advance's. Opening it starts
+Toronja Loader with that game and the console's full memory, without holding R and without the Homebrew menu.
 
-The title is only a shortcut: it has nothing of the game in it. Toronja Loader and the game's file must stay where they
-are. The same option takes the icon away.
+The title is only a shortcut: it has nothing of the game in it, it doesn't ask who plays, and it keeps no save data of its own (a game's saves are
+where they were, on the card). Toronja Loader and the game's file must stay where they
+are, with the same name. The same option takes the icon away.
+
+## Its picture
+
+The pictures there are of the game are shown together, and you choose one with **A**:
+
+| | |
+|---|---|
+| 3DS and DS | The game's own icon, there from the first moment. With internet, its **covers** from [GameTDB](https://www.gametdb.com): one for each language there is, its box and its cartridge |
+| Game Boy, Color and Advance | Their files have no icon. With internet, its **covers** and its title screen, from the [libretro-thumbnails](https://github.com/libretro-thumbnails) collection. And from the game itself: the program lets it begin on its own, for some seconds, and takes its title screen and other pictures of how it begins. Then the last thing you saw of it, those of its saved states, and its name in letters |
+| All of them | **Yours**: PNG, JPEG or BMP files in `/3ds-nx/icons`, of any size. One called as the game, or as its file, is the first |
+
+Covers and pictures join the others as they come: you can choose before they are all there. With no internet, nothing is waited for.
+
+The game that begins by itself has no save: yours isn't read or written.
+
+> [!NOTE]
+> The covers are asked for by the four letters of the game's code, or by the name of its release. Nothing else is sent. With the console off the
+> net (airplane mode), or with **Covers from the internet** off in the list's settings (**Y**), nothing is asked for.
+
+Then you see the icon as the HOME menu will have it:
+
+| | |
+|---|---|
+| **X** | Changes the name it will have there, with the console's keyboard |
+| **Y** | A picture that isn't square is put whole, over itself out of focus. This makes it fill the icon instead, its sides cut |
+| **A** | Installs it |
 
 ## What it needs
 
@@ -35,11 +62,13 @@ It is made by **Lockpick_RCM**, a payload that reads the keys of the console it 
 
 That is where Toronja Loader looks for it: there is nothing to copy. The file is your console's own: don't share it.
 
+## Playing with other consoles from an icon
+
+By **local wireless (LDN)** a console only finds those that opened the program the same way: all from an icon, or all from the Homebrew menu
+over the same Switch game. From icons, a 3DS game finds the same 3DS game's icon; the DS's and the Game Boys' find one another whatever their
+files are called. **Local network** doesn't mind how each was opened.
+
 ## If the console doesn't take the title
 
 The `.nsp` that was made is left in `/3ds-nx/`, to install with another installer. If that one refuses it too, the
 signature patches are missing or older than the console's firmware.
-
-## Not tried yet
-
-Installing an icon this way hasn't been run on a console yet: tell us how it goes.

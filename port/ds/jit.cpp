@@ -8,11 +8,16 @@
 // those), goes to the interpreter, which runs the whole instruction.
 //
 // Code that changes (a game's overlays): a write to a page with translated code ends the blocks it touches (jit_write).
+// On a PC the same, in x86-64: jit_x64.h has what is written, the rest is here.
 // DS_JITCHECK (the PC runner): every block also run by the interpreter and the two compared.
 #ifdef DS_JIT
 #include "ds.h"
 
+#ifdef __x86_64__
+#include "../translator/x64.h"
+#else
 #include "../translator/a64.h"
+#endif
 
 #include <stddef.h>
 #include <stdio.h>
@@ -23,7 +28,10 @@
 #include <unordered_map>
 #include <vector>
 
-#ifdef __SWITCH__
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#elif defined(__SWITCH__)
 #include <switch.h>
 #ifdef __SWITCH2__
 #include <kaihen.h>  // (its provider of libnx's Jit, kaihen-jit.o, linked in: tools/switch/build_ds.py)
@@ -33,7 +41,11 @@
 #endif
 
 namespace ds {
+#ifdef __x86_64__
+namespace X = translator::x64;
+#else
 namespace A = translator::a64;
+#endif
 
 bool jit_wanted = true;  // (a frontend's choice, before reset)
 #ifdef DS_JITCHECK
@@ -405,6 +417,7 @@ struct Block {
     u32 lo, hi;  // the bytes of its page it was made from
     Cpu *cpu;
     std::vector<u32> in;  // the exits (slots) that come here
+    std::vector<u8> was;  // ended by a write: the bytes it was made from (kill)
 };
 struct Page {
     std::vector<Block *> blocks;
@@ -416,6 +429,7 @@ struct JtEntry {
 };
 struct CpuJit {
     std::unordered_map<u32, Block *> map;
+    std::unordered_map<u32, std::vector<Block *>> ended;  // those a write ended, by key: they are good again if their bytes come back
     u32 nslots = 0;
 };
 constexpr u32 k_slots = 1u << 18, k_jt = 1u << 16, k_max_ops = 32;
@@ -435,14 +449,13 @@ struct State {
     void (*enter)(Cpu *, void *) = nullptr;
     bool vram_code = false;  // blocks made from video memory, which is mapped elsewhere often
     bool flushed = false, check = false, nochain = false;
-    u64 n_blocks = 0, n_flush = 0, n_kill = 0, n_data_writes = 0, n_enter = 0, n_interp[2] = {}, n_fallback = 0, n_calls = 0, n_bad = 0, n_checked = 0;
+    u64 n_blocks = 0, n_flush = 0, n_kill = 0, n_again = 0, n_data_writes = 0, n_enter = 0, n_interp[2] = {}, n_fallback = 0, n_calls = 0, n_bad = 0, n_checked = 0;
     u64 hist[2][256] = {};
     Ds *d = nullptr;
 };
 State *g;
 
 #define OFF(f) ((u32)offsetof(Cpu, f))
-constexpr u32 CPU = 19, PT = 20, BUD = 21, G0 = 22;
 
 // ---------------------------------------------------------------- memory for code
 bool code_alloc(State &s) {
@@ -466,6 +479,9 @@ bool code_alloc(State &s) {
     (void)keep;
     s.d->c9.jc.host = &jit;
     return true;
+#elif defined(_WIN32)
+    s.rw = s.rx = (u8 *)VirtualAlloc(nullptr, k_code_size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    return s.rx != nullptr;
 #else
     void *p = mmap(nullptr, k_code_size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) return false;
@@ -501,6 +517,10 @@ void code_end(State &s, size_t at, size_t n) {
 }
 
 // ---------------------------------------------------------------- the emitter
+#ifdef __x86_64__
+#include "jit_x64.h"
+#else
+constexpr u32 CPU = 19, PT = 20, BUD = 21, G0 = 22;
 struct Em {
     std::vector<u32> w;
     struct StubRef { u32 at, stub; };
@@ -512,6 +532,8 @@ struct Em {
     std::vector<u32> stop_refs;  // tbnz to the block's own stop veneer
 
     u32 here() const { return (u32)w.size(); }
+    size_t size() const { return w.size() * 4; }
+    void begin(u32 cost) { e(A::add_imm(A::SUB, BUD, BUD, cost) | A::X); }
     void e(u32 x) { w.push_back(x); }
     void mov_const(u32 d, u32 v) {
         if (v <= 0xffff) e(A::movz(d, v));
@@ -984,13 +1006,16 @@ struct Em {
         else v = rin(o, o.rm, 1);
         Slow sl;
         const u32 fields = o.op;
-        if (fields == 1) {  // the mode kept, and no interrupt let in: nothing else happens
+        if (fields == 1) {  // the mode kept, and no interrupt let in or none waiting: nothing else happens
             e(A::mem_at(A::LDR, 10, CPU, OFF(cpsr)));
             e(A::dp(A::EOR, 11, 10, v));
             limm(A::AND, 12, 11, 0x3f);
             sl.from.push_back(cbnz(12));
             const u32 off = tbnz(v, 7);
-            sl.from.push_back(tbnz(11, 7));
+            e(A::mem_at(A::LDR, 12, CPU, OFF(ie)));
+            e(A::mem_at(A::LDR, 13, CPU, OFF(iflags)));
+            e(A::dp(A::AND, 12, 12, 13));
+            sl.from.push_back(cbnz(12));
             bind(off);
             e(A::bfi(10, v, 0, 8));
             e(A::mem_at(A::STR, 10, CPU, OFF(cpsr)));
@@ -1268,11 +1293,14 @@ void make_stubs(State &s, Cpu &any) {
     code_end(s, 0, s.used);
     s.enter = (void (*)(Cpu *, void *))s.rx;
 }
+#endif
 
 // ---------------------------------------------------------------- the pages code came from
 template <class F> void each_view(Ds &d, const u8 *page, F f) {
     for (Cpu *c : {&d.c9, &d.c7}) {
         for (u32 p = 0; p < 0x7000; p++)
+            if (c->pt[p] == page) f(*c, p);
+        for (u32 p = 0xc000; p < 0xd000 && d.dsi; p++)  // (a DSi's main memory, again)
             if (c->pt[p] == page) f(*c, p);
         for (u32 p = 0xffff0; p < 0x100000; p++)
             if (c->pt[p] == page) f(*c, p);
@@ -1293,6 +1321,11 @@ void kill(State &s, Block *b) {
     for (u32 slot : b->in) c.jc.slots[slot] = s.stub[S_MISS];
     b->in.clear();
     s.n_kill++;
+    // (some games change an instruction of theirs and put it back, dozens of times a frame. What is translated stays where it is until all is
+    // dropped, and with the same bytes there again it isn't made again: `again`)
+    if (!b->was.empty()) return;
+    std::vector<Block *> &v = s.cj[c.arm9 ? 0 : 1].ended[b->key];
+    if (v.size() < 8) b->was.assign(b->page + b->lo, b->page + b->hi), v.push_back(b);
 }
 
 void flush_all(State &s) {
@@ -1301,7 +1334,7 @@ void flush_all(State &s) {
     s.all.clear();
     for (int k = 0; k < 2; k++) {
         Cpu &c = k ? s.d->c7 : s.d->c9;
-        s.cj[k].map.clear();
+        s.cj[k].map.clear(), s.cj[k].ended.clear();
         s.cj[k].nslots = 0;
         JtEntry *jt = (JtEntry *)c.jc.jt;
         for (u32 i = 0; i < k_jt; i++) jt[i].key = ~0u;
@@ -1313,7 +1346,7 @@ void flush_all(State &s) {
 
 bool exit_needed(Cpu &c) {
     // (checked against the interpreter, which runs the block whole: an interrupt waits for the block's end)
-    return c.halted || (!g->check && c.ime && irq_pending(c) && !(c.cpsr & 0x80)) || g->flushed;
+    return c.halted || (!g->check && c.ime && irq_pending(c) && !(c.cpsr & 0x80)) || g->flushed || (c.arm9 && c.ds->cut);
 }
 
 // A short jump back that may be a loop waiting for something (cpu_run's): nothing between the two that changes a register from its
@@ -1351,6 +1384,28 @@ bool may_wait(Cpu &c, u32 target, u32 from, bool thumb) {
     return true;
 }
 
+// a block takes its place: found by its key, and by a write to what it was made from
+void attach(State &s, CpuJit &cj, Block *b) {
+    cj.map[b->key] = b;
+    auto it = s.pages.find(b->page);
+    if (it == s.pages.end()) {
+        it = s.pages.emplace(b->page, Page()).first;
+        memset(it->second.count, 0, sizeof it->second.count);
+        protect(s, b->page);
+    }
+    it->second.blocks.push_back(b);
+    for (u32 h = b->lo / 2; h < (b->hi + 1) / 2 && h < 2048; h++)
+        if (it->second.count[h] < 255) it->second.count[h]++;
+}
+// one that a write ended, whose bytes are there again
+Block *again(State &s, CpuJit &cj, u32 key, const u8 *page) {
+    const auto it = cj.ended.find(key);
+    if (it == cj.ended.end()) return nullptr;
+    for (Block *b : it->second)
+        if (b->page == page && !memcmp(page + b->lo, b->was.data(), b->was.size())) return attach(s, cj, b), s.n_again++, b;
+    return nullptr;
+}
+
 Block *compile(Cpu &c, u32 key) {
     State &s = *g;
     CpuJit &cj = s.cj[c.arm9 ? 0 : 1];
@@ -1361,7 +1416,8 @@ Block *compile(Cpu &c, u32 key) {
     if (!(pc < 0x04000000 || vram || (c.arm9 && pc >= 0xffff0000))) return nullptr;
     const u8 *page = c.ptx[pc >> 12];
     if (!page) return nullptr;
-    if (s.used + 0x4000 > k_code_size || cj.nslots + 2 * k_max_ops + 8 > k_slots) flush_all(s);
+    if (Block *b = again(s, cj, key, page)) return b;
+    if (s.used + 0x8000 > k_code_size || cj.nslots + 2 * k_max_ops + 8 > k_slots) flush_all(s);
 
     s.vram_code = s.vram_code || vram;
     Op ops[k_max_ops + 2];
@@ -1407,7 +1463,7 @@ Block *compile(Cpu &c, u32 key) {
     }
     Em em;
     em.arm9 = c.arm9, em.c = &c;
-    em.e(A::add_imm(A::SUB, BUD, BUD, c.arm9 ? n : 2 * n) | A::X);  // (cpu_run's cost: a cycle an instruction, the ARM7 two)
+    em.begin((int)cost_of(c, n));  // (cpu_run's cost)
     const Op &last = ops[n - 1];
     for (u32 i = 0; i < n; i++) {
         const Op &o = ops[i];
@@ -1417,7 +1473,7 @@ Block *compile(Cpu &c, u32 key) {
     if (!(last.ends && last.cond == 14)) em.exit_static(a | (thumb ? 1 : 0), false);
     em.finish();
 
-    const size_t size = em.w.size() * 4;
+    const size_t size = em.size();
     code_begin(s);
     place(s, em, s.rw + s.used, s.rx + s.used);
     code_end(s, s.used, size);
@@ -1425,16 +1481,7 @@ Block *compile(Cpu &c, u32 key) {
     b->key = key, b->n = n, b->code = s.rx + s.used, b->page = page, b->lo = pc & 0xfff, b->hi = a - (pc & ~0xfffu), b->cpu = &c;
     s.used += (size + 15) & ~(size_t)15;
     Block *out = b.get();
-    cj.map[key] = out;
-    auto it = s.pages.find(page);
-    if (it == s.pages.end()) {
-        it = s.pages.emplace(page, Page()).first;
-        memset(it->second.count, 0, sizeof it->second.count);
-        protect(s, page);
-    }
-    it->second.blocks.push_back(out);
-    for (u32 h = out->lo / 2; h < (out->hi + 1) / 2 && h < 2048; h++)
-        if (it->second.count[h] < 255) it->second.count[h]++;
+    attach(s, cj, out);
     s.all.push_back(std::move(b));
     s.n_blocks++;
     return out;
@@ -1442,7 +1489,7 @@ Block *compile(Cpu &c, u32 key) {
 
 void interp_some(Cpu &c) {
     for (int n = 0; n < 16 && !c.halted; n++) cpu_step(c);
-    const s64 cost = c.arm9 ? 16 : 32;
+    const s64 cost = cost_of(c, 16);
     c.budget -= cost, c.cycles += cost;
     g->n_interp[c.arm9 ? 0 : 1]++;
 }
@@ -1454,7 +1501,6 @@ bool run_checked(Cpu &c, Block *b) {
     static Cpu before, want;
     memcpy((void *)&before, (void *)&c, sizeof c);
     const u32 key = b->key, count = b->n;
-    const s64 unit = c.arm9 ? 1 : 2;
     const u64 io0 = jit_io_touch;
     undo.clear();
     jit_logging = true;
@@ -1464,9 +1510,16 @@ bool run_checked(Cpu &c, Block *b) {
         if (c.halted || c.budget <= 0 || jit_io_touch != io0 || s.flushed) { clean = false; break; }
     }
     jit_logging = false;
+    // (a call to the BIOS takes time of its own, and translated code may stop after it: nothing to compare)
+    const u8 *code = c.ptx[key >> 12];
+    for (u32 i = 0; code && i < count; i++) {
+        u32 w = 0;
+        if (key & 1) memcpy(&w, code + (key & 0xffe) + 2 * i, 2), clean = clean && w >> 8 != 0xdf;
+        else memcpy(&w, code + (key & 0xffc) + 4 * i, 4), clean = clean && (w >> 24 & 15) != 15;
+    }
     if (!clean || (c.cpsr & 0x1f) != (before.cpsr & 0x1f) || s.cj[c.arm9 ? 0 : 1].map.count(key) == 0) {
         // (I/O, a wait, another mode, or it wrote over itself: the interpreter's result stands; the rest of the block is its too)
-        const s64 cost = count * unit;
+        const s64 cost = cost_of(c, count);
         c.budget -= cost, c.cycles += cost;
         return false;
     }
@@ -1518,8 +1571,8 @@ bool run_checked(Cpu &c, Block *b) {
     // (the interpreter's result stands)
     for (const Wrote &w : wrote)
         if (u8 *p = c.pt[w.a >> 12]) memcpy(p + (w.a & 0xfff), &w.v, w.size);
-    const s64 budget = before.budget - count * unit;
-    const u64 cycles = before.cycles + count * unit;
+    const s64 budget = before.budget - cost_of(c, count);
+    const u64 cycles = before.cycles + cost_of(c, count);
     memcpy((void *)&c, (void *)&want, sizeof c);
     c.budget = budget, c.cycles = cycles;
     return true;
@@ -1569,7 +1622,12 @@ static u32 f_ld8(Cpu *c, u32 a) {
     return leave_soon(*c), v;
 }
 static u32 f_lds8(Cpu *c, u32 a) { return (u32)(s32)(s8)f_ld8(c, a); }
-static u32 f_st32(Cpu *c, u32 a, u32 v) { return CALLED, wr32(*c, a, v), exit_needed(*c); }
+static u32 f_st32(Cpu *c, u32 a, u32 v) {
+    CALLED;
+    if (c->arm9 && a >> 6 == 0x04000400 >> 6) gpu3d_write(*c->ds, a & ~3u, v, 4);  // (the 3D's FIFO: thousands of them a frame in some games)
+    else wr32(*c, a, v);
+    return exit_needed(*c);
+}
 static u32 f_st16(Cpu *c, u32 a, u32 v) { return CALLED, wr16(*c, a, (u16)v), exit_needed(*c); }
 static u32 f_st8(Cpu *c, u32 a, u32 v) { return CALLED, wr8(*c, a, (u8)v), exit_needed(*c); }
 static void f_ldm(Cpu *c, u32 a, u32 n) {
@@ -1637,6 +1695,38 @@ static u32 f_swi(Cpu *c, u32 n, u32 addr, u32 len) {
 }
 
 // a write to a page translated code came from (wr*_io, mem.cpp), before it is made
+// The video memory's banks somewhere else, with code made from them (the ARM7's wireless code in some games): the blocks whose place holds
+// another page now are ended, and good again when it is back. Not all that is translated: some games move a bank every frame
+static void vram_moved(State &s) {
+    const u8 *const v0 = s.d->vram;
+    constexpr u32 k_vram = 656 / 4;
+    bool code[k_vram] = {};
+    for (u32 v = 0; v < k_vram; v++) {
+        const auto it = s.pages.find(v0 + v * 0x1000);
+        if (it == s.pages.end()) continue;
+        const u8 *const page = it->first;
+        Page &p = it->second;
+        for (size_t i = 0; i < p.blocks.size();) {
+            Block *b = p.blocks[i];
+            if (b->cpu->ptx[b->key >> 12] == page) {
+                i++;
+                continue;
+            }
+            for (u32 h = b->lo / 2; h < (b->hi + 1) / 2 && h < 2048; h++)
+                if (p.count[h]) p.count[h]--;
+            kill(s, b);
+            p.blocks[i] = p.blocks.back();
+            p.blocks.pop_back();
+        }
+        code[v] = !p.blocks.empty();
+        if (!code[v]) s.pages.erase(it);
+    }
+    // (the tables for writes were just copied: those that still have code are the slow way again)
+    for (Cpu *c : {&s.d->c9, &s.d->c7})
+        for (u32 p = 0x6000; p < 0x7000; p++)
+            if (const u64 v = (u64)(c->pt[p] - v0) / 0x1000; c->pt[p] && v < k_vram && code[v]) c->jc.ptw[p] = nullptr;
+}
+
 void jit_write(Cpu &c, u32 a, u32 size) {
     State &s = *g;
     const u8 *page = c.pt[a >> 12];
@@ -1675,8 +1765,8 @@ void jit_write(Cpu &c, u32 a, u32 size) {
 void jit_mapped(Ds &d, bool vram_only) {
     if (!g || !d.c9.jc.on) return;
     if (vram_only) {
-        if (g->vram_code) flush_all(*g);
         for (Cpu *c : {&d.c9, &d.c7}) memcpy(c->jc.ptw + 0x6000, c->pt + 0x6000, 0x1000 * sizeof(u8 *));
+        if (g->vram_code) vram_moved(*g);
         return;
     }
     g->pages.clear();  // (nothing to give back: the tables are copied whole)
@@ -1714,7 +1804,7 @@ void jit_init(Ds &d) {
     }
     make_stubs(st, d.c9);
     flush_all(st);
-    log("[jit] the game's code is translated on the console as it runs%s\n", st.check ? " (and checked against the interpreter)" : "");
+    log("[jit] the game's code is translated as it runs%s\n", st.check ? " (and checked against the interpreter)" : "");
 }
 
 void jit_quit(Ds &d) {
@@ -1722,6 +1812,8 @@ void jit_quit(Ds &d) {
 #ifdef __SWITCH__
     const Result rc = jitClose((Jit *)d.c9.jc.host);
     log("[jit] code memory given back: %08x\n", (unsigned)rc);
+#elif defined(_WIN32)
+    VirtualFree(g->rw, 0, MEM_RELEASE);
 #else
     munmap(g->rw, k_code_size);
 #endif
@@ -1729,6 +1821,7 @@ void jit_quit(Ds &d) {
         free(c->jc.ptw), free(c->jc.slots), free(c->jc.slot_key), free(c->jc.jt);
         c->jc.ptw = c->pt, c->jc.on = false;
     }
+    *g = State{};  // (a second DS may be started again)
     g = nullptr;
 }
 
@@ -1736,9 +1829,9 @@ void jit_stats(Ds &d) {
     if (!g) return;
     State &s = *g;
     (void)d;
-    log("[jit] %llu blocks (%zu KB of code), %llu ended by writes, %llu times all dropped; %llu entries, %llu instructions left to the "
+    log("[jit] %llu blocks (%zu KB of code), %llu ended by writes (%llu good again), %llu times all dropped; %llu entries, %llu instructions left to the "
         "interpreter, %llu calls for I/O and the BIOS, %llu runs of it outside translated code (ARM9 %llu); %llu data writes to pages with code\n",
-        (unsigned long long)s.n_blocks, s.used >> 10, (unsigned long long)s.n_kill, (unsigned long long)s.n_flush,
+        (unsigned long long)s.n_blocks, s.used >> 10, (unsigned long long)s.n_kill, (unsigned long long)s.n_again, (unsigned long long)s.n_flush,
         (unsigned long long)s.n_enter, (unsigned long long)s.n_fallback, (unsigned long long)s.n_calls, (unsigned long long)(s.n_interp[0] + s.n_interp[1]),
         (unsigned long long)s.n_interp[0], (unsigned long long)s.n_data_writes);
     if (s.check) log("[jit] checked %llu blocks: %llu differ\n", (unsigned long long)s.n_checked, (unsigned long long)s.n_bad);
@@ -1768,6 +1861,10 @@ void jit_run(Cpu &c) {
     s32 pending = -1;
     u64 flushes = s.n_flush;
     while (c.budget > 0) {
+        if (__builtin_expect(c.arm9 && c.ds->cut, 0)) {  // (the ARM7's turn: the rest of this one isn't used)
+            c.ds->cut_left = c.budget, c.budget = 0;
+            return;
+        }
         if (c.halted) {
             if (irq_pending(c)) c.halted = false;
             else {

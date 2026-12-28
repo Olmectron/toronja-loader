@@ -12,13 +12,11 @@
 #include <string>
 #include <vector>
 
+#include "theme.h"
+
 extern "C" const u8 default_font_bin[];  // libnx's console font: 16x16, a bit a pixel
 
 namespace ui {
-// the options' colours, as a console's settings have them
-constexpr u32 S_BG = 0xff2d2d2du, S_LINE = 0xff5a5a5au, S_TEXT = 0xffffffffu, S_DIM = 0xffa8a8a8u, S_HI = 0xffc5ff00u /* (0, 255, 197) */,
-              S_ROW = 0xff3c3c3cu, S_VALUE = 0xffe3c300u /* (0, 195, 227) */, S_INK = 0xff1a1412u, S_WARN = 0xff60ffffu;
-
 struct Canvas {
     u32 *px;
     u32 stride;
@@ -162,6 +160,7 @@ struct Row {
     bool dim = false;       // it does nothing now
     unsigned slots = 0;     // the save slots' row: the ones with a save, a bit each
     int slot = 0;           // and the one chosen (1 to 9; 0: an ordinary row)
+    u32 swatch = 0;         // a colour shown before the value
 };
 struct Line {
     std::string text;
@@ -179,6 +178,7 @@ struct Screen {
     std::vector<Line> about;              // each wrapped to the width there is
     std::string help;
     u32 bg = S_BG;
+    bool painted = false;                 // the background is there already (theme::paint)
 };
 constexpr int k_side_x = 48, k_side_w = 330, k_top = 124, k_px = 450, k_pw = 774, k_end = 648, k_button_h = 64;
 struct Places {  // where the parts of a screen are
@@ -224,7 +224,7 @@ inline std::string cut(const std::string &s, int most) {
 }
 inline void draw(Canvas &c, const Screen &s) {
     const Places p = places_of(s);
-    c.rect(0, 0, 1280, 720, s.bg);
+    if (!s.painted) c.rect(0, 0, 1280, 720, s.bg);
     const std::string title = cut(s.title, 35);
     const int title_y = s.status.text.empty() ? 30 : 22;
     c.text(72, title_y, title.c_str(), S_TEXT, 2);
@@ -238,7 +238,7 @@ inline void draw(Canvas &c, const Screen &s) {
         const bool here = i == s.section;
         if (here && !s.in_rows) ring(c, k_side_x, y, k_side_w, p.side_h, s.bg);
         if (here) c.rect(k_side_x + 10, y + 12, 4, p.side_h - 24, S_HI);
-        c.text(k_side_x + 28, y + (p.side_h - 16) / 2, s.sections[(size_t)i].c_str(), here ? S_HI : S_TEXT);
+        c.text(k_side_x + 28, y + (p.side_h - 16) / 2, s.sections[(size_t)i].c_str(), here ? S_PICK : S_TEXT);
         if (i == s.marked) c.text(k_side_x + k_side_w - 32, y + (p.side_h - 16) / 2, "!", S_WARN);
     }
     for (int i = 0; i < (int)s.buttons.size(); i++) {
@@ -246,7 +246,7 @@ inline void draw(Canvas &c, const Screen &s) {
         const bool here = s.section == n + i;
         const std::string &t = s.buttons[(size_t)i];
         c.round_rect(k_side_x, y, k_side_w, k_button_h, k_button_h / 2, here ? S_HI : S_ROW);
-        c.text(k_side_x + (k_side_w - text_w(t)) / 2, y + 24, t.c_str(), here ? S_INK : S_TEXT);
+        c.text(k_side_x + (k_side_w - text_w(t)) / 2, y + 24, t.c_str(), here ? S_INK : S_ROW_TEXT);
     }
     c.rect(410, 108, 1, k_end - 108, S_LINE);
     // the chosen section's rows
@@ -264,11 +264,12 @@ inline void draw(Canvas &c, const Screen &s) {
                 const int bx = k_px + 200 + (i - 1) * 36, by = y + (p.row_h - 28) / 2;
                 const bool used = r.slots >> i & 1;
                 if (i == r.slot) c.round_rect(bx - 3, by - 3, 34, 34, 8, S_HI);
-                c.round_rect(bx, by, 28, 28, 6, used ? 0xff8cd681u : S_ROW);
+                c.round_rect(bx, by, 28, 28, 6, used ? S_GOOD : S_ROW);
                 const char d[2] = {(char)('0' + i), 0};
-                c.text(bx + 6, by + 6, d, used ? S_INK : S_DIM);
+                c.text(bx + 6, by + 6, d, used ? S_INK_GOOD : S_ROW_DIM);
             }
         c.text(k_px + k_pw - 20 - text_w(v), ty, v.c_str(), r.dim ? S_DIM : r.colour);
+        if (r.swatch) c.round_rect(k_px + k_pw - 20 - text_w(v) - 56, ty - 6, 40, 28, 6, S_DIM), c.round_rect(k_px + k_pw - 20 - text_w(v) - 54, ty - 4, 36, 24, 5, r.swatch);
     }
     if (rows > p.shown && p.shown > 0) {  // where in the list this is
         const int h = p.shown * p.pitch - 12, bar = std::max(24, h * p.shown / rows);

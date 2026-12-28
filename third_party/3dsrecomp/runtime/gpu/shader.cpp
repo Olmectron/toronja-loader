@@ -628,7 +628,7 @@ void shader_run(const ShaderProgram *P, ShaderUnit &u, const bool *ub, const u8 
 }
 
 // ---------------------------------------------------------------- native code
-#if defined(__aarch64__) && (defined(__SWITCH__) || defined(SHADER_JIT_TEST))
+#if (defined(__aarch64__) && (defined(__SWITCH__) || defined(SHADER_JIT_TEST))) || (defined(__x86_64__) && defined(TORONJA_DESKTOP))
 }  // namespace gpu
 #include "shader_jit.h"
 namespace gpu {
@@ -721,98 +721,33 @@ const LeftInfo &left_info(const ShaderProgram *p, u32 entry) {
 }
 }  // namespace
 
-// What a run of entry with these bools and int uniforms leaves in the temporaries, from the program as its GLSL has it (flow the bools
-// decide is resolved there: the code for the other settings, which writes the same registers otherwise, is left out). For each
-// component: never written (it keeps what was there), a copy of one float uniform's component on every path that writes it, or
-// anything else (unknown: 0). (A model program of a rhythm game writes its position's w as a copy of c93.y on each of its three
-// paths, and another setting's skinning code writes it otherwise: read from the code alone, the w came out unknown, console 2026-12-11.)
+// What a run of entry with these bools leaves in the temporaries, from the instructions its GLSL is written from (flow the bools decide is
+// resolved there: the code for the other settings, which writes the same registers otherwise, is left out). For each component: never
+// written (it keeps what was there), a copy of one float uniform's component on every path that writes it, or anything else (unknown:
+// 0). (A model program of a rhythm game writes its position's w as a copy of c93.y on each of its three paths, and another setting's
+// skinning code writes it otherwise: read from the code alone, the w came out unknown, console 2026-12-11.)
+// It was read from the GLSL itself, written out for this alone at a program's first draw with each set of bools and int uniforms: 1 to 4 ms
+// each on a Switch, and what drew a new thing in a scene for the first time took two pictures' time (console, 2026-12-28).
 namespace {
 struct LeftRun {
     u8 state[64];  // 0 not written, 1 a uniform's copy, 2 unknown
     u8 uni[64], sel[64];
+    void write(const DInst &I) {
+        if (I.op == OP_CMP || I.op == OP_MOVA || I.dst < REG_TMP || I.dst >= REG_UNI) return;
+        const bool copy = I.op == OP_MOV && I.rel != 0 && !I.neg[0][0] && I.src[0] >= REG_UNI && I.src[0] < REG_OUT;
+        for (u32 c = 0; c < 4; c++) {
+            if (!I.mask[c]) continue;
+            const u32 at = (I.dst - REG_TMP) * 4u + c;
+            const u8 n = copy ? (u8)(I.src[0] - REG_UNI) : 0, from = I.sel[0][c];
+            if (!copy || (state[at] == 1 && (uni[at] != n || sel[at] != from))) state[at] = 2;
+            else if (!state[at]) state[at] = 1, uni[at] = n, sel[at] = from;
+        }
+    }
 };
-// "f[N]", "(f[N])", "(f[N]).swz" or "f[N].swz": N and the swizzle ("" for none); false for anything else
-bool uniform_copy(const std::string &e, u32 *n, std::string *swz) {
-    size_t i = 0;
-    const bool paren = e.compare(0, 1, "(") == 0;
-    if (paren) i = 1;
-    if (e.compare(i, 2, "f[") != 0) return false;
-    i += 2;
-    u32 v = 0;
-    const size_t d0 = i;
-    while (i < e.size() && isdigit((unsigned char)e[i])) v = v * 10 + (u32)(e[i++] - '0');
-    if (i == d0 || i >= e.size() || e[i] != ']') return false;
-    i++;
-    if (paren) {
-        if (i >= e.size() || e[i] != ')') return false;
-        i++;
-    }
-    swz->clear();
-    if (i < e.size()) {
-        if (e[i] != '.') return false;
-        for (i++; i < e.size(); i++) {
-            if (!strchr("xyzw", e[i])) return false;
-            *swz += e[i];
-        }
-        if (swz->empty() || swz->size() > 4) return false;
-    }
-    *n = v;
-    return v < 96;
-}
-LeftRun left_run(const std::string &s) {
-    LeftRun r;
-    memset(&r, 0, sizeof r);
-    auto word = [](char c) { return isalnum((unsigned char)c) || c == '_' || c == '.' || c == '['; };
-    for (size_t i = 0; i + 3 < s.size(); i++) {
-        if (s[i] != 't' || (i && word(s[i - 1])) || !isdigit((unsigned char)s[i + 1])) continue;
-        size_t j = i + 1;
-        u32 reg = 0;
-        while (j < s.size() && isdigit((unsigned char)s[j])) reg = reg * 10 + (u32)(s[j++] - '0');
-        std::string mask = "xyzw";
-        if (j < s.size() && s[j] == '.') {
-            mask.clear();
-            for (j++; j < s.size() && strchr("xyzw", s[j]); j++) mask += s[j];
-        }
-        if (s.compare(j, 3, " = ") != 0 || reg > 15 || mask.empty()) continue;
-        const size_t semi = s.find(';', j);
-        if (semi == std::string::npos) break;
-        std::string rhs = s.substr(j + 3, semi - j - 3);
-        bool via = false;  // "tR.m = r_.m": the value is the r_ = ... just before
-        if (rhs.compare(0, 3, "r_.") == 0 || rhs == "r_") {
-            const size_t v = s.rfind("vec4 r_ = ", i);
-            const size_t vs = v == std::string::npos ? v : s.find(';', v);
-            if (v == std::string::npos || vs == std::string::npos || vs > i) rhs.clear();
-            else rhs = s.substr(v + 10, vs - v - 10), via = true;
-        }
-        u32 n = 0;
-        std::string swz;
-        const bool copy = !rhs.empty() && uniform_copy(rhs, &n, &swz);
-        for (size_t k = 0; k < mask.size(); k++) {
-            const u32 c = (u32)(strchr("xyzw", mask[k]) - "xyzw");
-            const u32 b = reg * 4 + c;
-            if (!copy) {
-                r.state[b] = 2;
-                continue;
-            }
-            // which source component: by name through r_ (a vec4), else the k-th of a swizzle as long as the mask
-            int sc = (int)c;
-            if (swz.size() == 4) sc = (int)(strchr("xyzw", swz[via ? c : (mask.size() == 4 ? c : k)]) - "xyzw");
-            else if (swz.size() == 1) sc = (int)(strchr("xyzw", swz[0]) - "xyzw");
-            else if (!swz.empty() && swz.size() == mask.size() && !via) sc = (int)(strchr("xyzw", swz[k]) - "xyzw");
-            else if (!swz.empty()) {
-                r.state[b] = 2;
-                continue;
-            }
-            if (r.state[b] == 0) r.state[b] = 1, r.uni[b] = (u8)n, r.sel[b] = (u8)sc;
-            else if (r.state[b] == 1 && (r.uni[b] != n || r.sel[b] != sc)) r.state[b] = 2;
-        }
-        i = semi;
-    }
-    return r;
-}
+bool left_run(const ShaderProgram *P, u32 entry, u32 b, LeftRun *r);  // (below, with what writes the GLSL) false: there is no GLSL for it
 }  // namespace
 
-void shader_left_draw(const ShaderProgram *p, u32 entry, const V4 *f, const bool *b, const u8 (*iu)[4]) {
+void shader_left_draw(const ShaderProgram *p, u32 entry, const V4 *f, const bool *b) {
     memcpy(shader_left, left_next, sizeof shader_left);
     if (!p || entry >= p->ins.size()) return;
     // Nothing is worked out until a game draws with a program that reads what another left: most never do, and pay only this.
@@ -823,15 +758,11 @@ void shader_left_draw(const ShaderProgram *p, u32 entry, const V4 *f, const bool
     static std::unordered_map<u64, LeftRun> cache;
     u64 key = (p->hash ? p->hash : (u64)(uintptr_t)p) * 31 + entry;
     key = (key ^ bm) * 0x100000001b3ull;
-    for (u32 i = 0; i < 4; i++)
-        for (u32 k = 0; k < 4; k++) key = (key ^ iu[i][k]) * 0x100000001b3ull;
     auto it = cache.find(key);
     if (it == cache.end()) {
-        if (cache.size() > 4096) cache.clear();  // (each set of bools and int uniforms a program is drawn with: a few in a game)
-        u32 inputs = 0;
-        const std::string text = shader_glsl_spec(p, entry, bm, iu, &inputs);
-        LeftRun r = left_run(text);
-        if (text.empty()) {  // (no GLSL for it: what the code alone says, as before)
+        if (cache.size() > 4096) cache.clear();  // (each set of bools a program is drawn with: a few in a game)
+        LeftRun r;
+        if (!left_run(p, entry, bm, &r)) {  // (no GLSL for it: what the code alone says, as before)
             const LeftInfo &li = left_info(p, entry);
             memset(&r, 0, sizeof r);
             for (const LeftInfo::Set &s : li.sets) r.state[s.reg * 4 + s.comp] = 1, r.uni[s.reg * 4 + s.comp] = s.uni, r.sel[s.reg * 4 + s.comp] = s.sel;
@@ -1123,6 +1054,8 @@ namespace {
 struct MslWriter {
     const ShaderProgram *P;
     std::string o;
+    LeftRun *left = nullptr;  // not the text, only what each instruction written out would leave in the temporaries (left_run)
+    u32 left_n = 0;           // how many were
     const char *al = "0";  // the loop counter register's expression
     // a geometry shader's registers are named apart from its vertex shader's, in the one GLSL shader both make (shader_glsl_gs): "g" before
     // them, its uniforms gf, and its outputs in the bank its emits have come to (shader_run switches banks at every EMIT); -1: a vertex shader's o
@@ -1195,6 +1128,12 @@ struct MslWriter {
     }
     // an arithmetic (or NOP) instruction; false for flow control and END
     bool op(const DInst &I) {
+        if (left) {
+            if (I.op > OP_NOP) return false;
+            left_n++;
+            if (I.op != OP_NOP) left->write(I);
+            return true;
+        }
         switch (I.op) {
         case OP_ADD: write(I, src(I, 0) + " + " + src(I, 1)); break;
         case OP_MUL: write(I, "vs_mul(" + src(I, 0) + ", " + src(I, 1) + ")"); break;
@@ -1716,7 +1655,7 @@ struct SpecGen {
     bool block(u32 s, u32 e, bool in_loop, int inc) {
         u32 i = s;
         while (i < e && !fail) {
-            if (w.o.size() > 400000) {
+            if (w.o.size() > 400000 || w.left_n > 6000) {
                 fail = true; why = __LINE__; at = i;
                 break;
             }
@@ -2019,6 +1958,17 @@ std::string shader_glsl_spec(const ShaderProgram *P, u32 entry, u32 b, const u8 
     }
     return glsl_text(w.o, false);
 }
+
+namespace {
+bool left_run(const ShaderProgram *P, u32 entry, u32 b, LeftRun *r) {
+    memset(r, 0, sizeof *r);
+    MslWriter w{P};
+    w.left = r;
+    SpecGen g{w, P, (u32)P->ins.size(), b, nullptr};
+    g.block(entry, g.n, false, 0);
+    return !g.fail;
+}
+}  // namespace
 
 std::string shader_glsl_gs(const ShaderProgram *P, u32 entry, u32 b, const u8 (*iu)[4], u64 out_comps, u32 in_regs, bool turns, u32 *tris,
                            u32 prim_lo, u32 prim_hi) {

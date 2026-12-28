@@ -8,7 +8,7 @@
 | A mod that is always on | `/3ds-nx/mods/<TITLE ID>/` | By being there |
 | Textures | `/3ds-nx/textures/<TITLE ID>/`, or `/3ds-nx/load/textures/<TITLE ID>/` | By being there |
 | Cheats | `/3ds-nx/cheats/<TITLE ID>.txt`, or `/3ds-nx/cheats/<TITLE ID>/cheats.txt` | In the game's menu, one by one |
-| Screen layouts | `/3ds-nx/games/<title id>/layouts.txt`, or in the always-on mod's folder | R3, or the settings |
+| Screen layouts | Made in the game's menu, or `/3ds-nx/games/<title id>/layouts.txt`, or in the always-on mod's folder | R3, or the settings |
 
 ## Mods
 
@@ -45,7 +45,7 @@ remembers which were on.
 
 ## Layouts
 
-`layouts.txt` adds arrangements of the two screens after the eight every game has: see [layouts.md](../layouts.md). A widescreen mod's own come with the mod
+`layouts.txt` adds arrangements of the two screens to the ten every game has: see [Screen layouts](Screen-layouts.md). A widescreen mod's own come with the mod
 when it is the always-on one.
 
 ### 16:9 for the top screen
@@ -58,7 +58,9 @@ too, but if the picture doesn't follow at once it does at the next scene. Starti
 
 A layout of your own with a 16:9 top screen (`wide` at the end of its `top` line, or drawn so in the PC tool) turns the patch on too.
 
-A wider picture can show glitches at the sides: that is why it is kept to those layouts. The game's options have the row **16:9 for
+**[Aspect ratio](Graphics.md#aspect-ratio), 16:9, wider view** in the game's menu turns the patch on too, in every layout.
+
+A wider picture can show glitches at the sides: that is why it is kept to those choices. The game's options have the row **16:9 for
 the top screen** to leave the patch out altogether (from nx2-flow, the option of the same name, or `--wide off`); the game is
 prepared again, in seconds.
 
@@ -66,4 +68,5 @@ One of the ten games' patches can't be turned on and off while the game runs: fo
 made on the PC is.
 
 A line `wide = 1` in `layouts.txt` says the game's picture is 16:9 (a widescreen patch or mod is in): the top screen then has
-those proportions in every layout, the eight included. Without that line a 16:9 top screen only stretches the picture.
+those proportions in every layout, the program's own included. Without that line a 16:9 top screen only stretches the picture,
+unless **Aspect ratio** is at **16:9, wider view**.

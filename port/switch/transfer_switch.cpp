@@ -91,11 +91,11 @@ bool reply_ok(int fd) {
     return send_all(fd, &ok, 1);
 }
 
-// "/a/b" -> "sdmc:/a/b"; empty if not allowed
+// "/a/b" -> CARD "/a/b"; empty if not allowed
 std::string card_path(const std::string &p) {
     if (p.empty() || p[0] != '/' || (p + "/").find("/../") != std::string::npos || p.find('\\') != std::string::npos || p.find(':') != std::string::npos)
         return {};
-    std::string out = "sdmc:" + p;
+    std::string out = CARD + p;
     while (out.size() > 6 && out.back() == '/') out.pop_back();
     return out;
 }
@@ -108,14 +108,14 @@ void make_folders(const std::string &path, bool whole) {
 bool do_ping(int fd) {
     u64 free_b = 0, total_b = 0;
     struct statvfs v {};
-    if (statvfs("sdmc:/", &v) == 0) free_b = (u64)v.f_bavail * v.f_frsize, total_b = (u64)v.f_blocks * v.f_frsize;
+    if (statvfs(CARD "/", &v) == 0) free_b = (u64)v.f_bavail * v.f_frsize, total_b = (u64)v.f_blocks * v.f_frsize;
     const std::string name = "3ds-nx (in a game) switch1";
     const u16 n = (u16)name.size();
     return reply_ok(fd) && send_all(fd, &free_b, 8) && send_all(fd, &total_b, 8) && send_all(fd, &n, 2) && send_all(fd, name.data(), n);
 }
 
 bool do_list(int fd, const std::string &path) {
-    const std::string dir_path = path == "sdmc:" ? "sdmc:/" : path;
+    const std::string dir_path = path == CARD ? CARD "/" : path;
     DIR *d = opendir(dir_path.c_str());
     if (!d) return reply_errno(fd, errno, "opendir");
     std::vector<u8> out;
@@ -242,7 +242,7 @@ bool do_get(int fd, const std::string &path, bool data, std::vector<u8> &buf) {
 }
 
 bool do_delete(int fd, const std::string &path) {
-    if (path == "sdmc:") return reply_error(fd, "not the whole card");
+    if (path == CARD) return reply_error(fd, "not the whole card");
     struct stat st {};
     if (stat(path.c_str(), &st) != 0) return reply_errno(fd, errno, "stat");
     const bool dir = S_ISDIR(st.st_mode);

@@ -6,6 +6,7 @@
 #include "gpu/pica.h"
 
 namespace gpu {
+std::atomic<bool> widen_on{false};  // (pica.h)
 #ifdef __WIIU__
 u64 g_cpu_route[4];
 #endif
@@ -117,10 +118,13 @@ inline void load_vertex(const Loader &L, u32 vertex, V4 *in, const V4 *defaults 
 // ---------------------------------------------------------------- output mapping
 struct OutMap {
     s8 slot_src[24];  // attrib*4+comp in the output buffer, or -1 (=1.0)
+    float widen;      // (pica.h: widen_of)
 };
+float widen_now(u32 n) { return widen_of(f24(g.regs[R::VP_W] & 0xffffff), f24(g.regs[R::VP_H] & 0xffffff), n); }
 
-void setup_outmap(OutMap &m) {
+void setup_outmap(OutMap &m, u32 n = g.regs[R::NUM_VERTICES]) {
     for (auto &s : m.slot_src) s = -1;
+    m.widen = widen_now(n);
     const u32 total = g.regs[R::VS_OUT_TOTAL] & 7;
     for (u32 a = 0; a < total; a++) {
         const u32 map = g.regs[R::VS_OUT_MAP + a];
@@ -135,6 +139,7 @@ inline void map_vertex(const OutMap &m, const V4 *buf, OutVertex &o) {
     float *d = (float *)&o;
     const float *s = buf[0].v;
     for (u32 i = 0; i < 24; i++) d[i] = m.slot_src[i] >= 0 ? s[m.slot_src[i]] : 1.0f;
+    if (m.widen != 1.0f) d[1] = widened(d[1], d[3], m.widen);
     for (u32 i = 0; i < 4; i++) {
         float c = fabsf(o.color[i]);
         o.color[i] = c < 1.0f ? c : 1.0f;
@@ -554,7 +559,7 @@ void vtx_immediate_vertex() {
         gs_submit_vertex(buf);
     } else {
         OutMap m;
-        setup_outmap(m);
+        setup_outmap(m, 4);  // (as few as these are, at most times)
         OutVertex v;
         map_vertex(m, buf, v);
         pa_submit(v);
@@ -927,7 +932,7 @@ void vtx_draw(bool indexed) {
     }
     draw_counter++;
     const u32 *regs = g.regs;
-    shader_left_draw(shader_get_program(g.vs), regs[R::VS + R::SH_ENTRY] & 0xffff, g.vs.f, g.vs.b, g.vs.i);
+    shader_left_draw(shader_get_program(g.vs), regs[R::VS + R::SH_ENTRY] & 0xffff, g.vs.f, g.vs.b);
     Loader L;
     setup_loader(L);
     u32 n = regs[R::NUM_VERTICES];
@@ -1003,6 +1008,7 @@ void vtx_draw(bool indexed) {
         return shader_jit(prog, u, g.vs.b, g.vs.i, entry);
     };
     if (gsp.active) {
+        gsp.map.widen = widen_now(g.regs[R::NUM_VERTICES]);  // (the viewport may be another since gs_reconfigure)
 #ifdef RECOMP_VS_LOG
         {
             extern void vs_log(const ShaderProgram *, u32, const ShaderSetup &, const s8 *);
