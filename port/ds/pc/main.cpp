@@ -329,6 +329,32 @@ int main(int argc, char **argv) {
                 d.f2d->deep3d = deep;
             }
         }
+        // DS_BESIDE=every,folder,x,y: both screens with what is past their edges (Frame2D::around, remembered), in pictures w<frame>.ppm
+        if (static const char *const bs = getenv("DS_BESIDE"); bs) {
+            static int each, ax, ay;
+            static char dir[400];
+            static const bool read = sscanf(bs, "%d,%399[^,],%d,%d", &each, dir, &ax, &ay) == 4;
+            static u32 o[2][k_most_px], x[2][k_most_px];
+            u32 *const op[2] = {o[0], o[1]}, *const xp[2] = {x[0], x[1]};
+            Frame2D &g = *d.f2d;
+            if (read) {
+                for (int s = 0; s < 2; s++) g.around[s] = {ax, ay}, g.remember[s] = true;
+                gpu2d_render(g, op, xp);
+                const int w = g.around[0].w(), h = g.around[0].h();
+                char name[512];
+                snprintf(name, sizeof name, "%s/w%05d.ppm", dir, f);
+                if (FILE *out = f % each ? nullptr : fopen(name, "wb")) {
+                    fprintf(out, "P6 %d %d 255%c", w, h * 2, 10);
+                    for (int i = 0; i < w * h * 2; i++) {
+                        const u32 c = o[i / (w * h)][i % (w * h)];
+                        const u8 rgb[3] = {(u8)c, (u8)(c >> 8), (u8)(c >> 16)};
+                        fwrite(rgb, 3, 1, out);
+                    }
+                    fclose(out);
+                }
+                for (int s = 0; s < 2; s++) g.around[s] = {}, g.remember[s] = false;
+            }
+        }
         // DS_TMORE=from,to,x,y,kind (1 remembered, 2 a scene): the 2D's time for those frames as they are and with more of the game past the top screen's edges
         // (Frame2D::around), and a sum of those pictures, to compare two builds. With DS_TWO=1 they are drawn by two threads
         if (static const char *const tm = getenv("DS_TMORE"); tm) {
@@ -341,7 +367,7 @@ int main(int argc, char **argv) {
             if (read && f <= to) {  // (from the start: what is remembered is)
                 Frame2D &g = *d.f2d;
                 for (int k = 0; k < 2; k++) {
-                    g.around[0] = k ? Around{ax, ay} : Around{}, g.around[1] = {}, g.remember = k && rem == 1;
+                    g.around[0] = k ? Around{ax, ay} : Around{}, g.around[1] = {}, g.remember[0] = g.remember[1] = k && rem == 1;
                     if (rem == 2 && g.has3d) g.gpu3d = true, g.deep3d = k, gpu3d_see_through(g.see3d, g.span3d);  // (as with a GPU that draws the 3D, and a scene)
                     const auto t0 = std::chrono::steady_clock::now();
                     if (getenv("DS_TWO")) {
@@ -353,7 +379,7 @@ int main(int argc, char **argv) {
                     if (f > from) ms[k] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / (to - from);
                 }
                 for (int i = 0; i < g.around[0].w() * g.around[0].h(); i++) h = (h ^ o[0][i]) * 0x100000001b3ull;
-                g.around[0] = {}, g.remember = g.deep3d = false;
+                g.around[0] = {}, g.remember[0] = g.remember[1] = g.deep3d = false;
                 if (rem == 2) g.gpu3d = false;
                 if (f == to) fprintf(stderr, "[tmore] 2D %.2f ms a frame, with more %.2f ms; sum %016llx\n", ms[0], ms[1], (unsigned long long)h);
             }

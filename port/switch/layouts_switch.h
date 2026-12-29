@@ -83,6 +83,7 @@ struct Layout {
     From from = BUILT;
     std::string picture;  // around the screens: a file's name, "" none
     bool front = false;   // it goes over them
+    float room = 1;       // how much wider than 4:3 a 3DS's bottom screens are here (change_shape)
     bool gone = false;    // deleted while the game runs: it keeps its place (other threads read the table) and isn't shown or saved
     // the bottom screen a point is on, for the touch screen (the one drawn last is on top); null: none
     const Item *bottom_at(int px, int py) const {
@@ -118,16 +119,27 @@ inline int &patched_wide() {
     static int w = 0;
     return w;
 }
-// The menus' "Aspect ratio" (aspect.h), over every layout: at() gives them with the screens so. A 3DS's top screen goes from 5:3 to 16:9 (WIDER:
-// the vertex programs show more at the sides, pica.h's widen_of); a DS's two, only STRETCHED, as wide as the room beside them lets them be
-inline std::atomic<int> &shape() {
-    static std::atomic<int> s{aspect::ORIGINAL};
-    return s;
+// The menus' "Aspect ratio" of each screen (aspect.h), over every layout: at() gives them with the screens so. A 3DS's top screen goes from 5:3
+// to 16:9 (WIDER: the vertex programs show more at the sides, pica.h's widen_of); its bottom one, and a DS's two when STRETCHED, as wide as the
+// room beside them lets them be
+inline std::atomic<int> &shape(int screen) {
+    static std::atomic<int> s[2] = {{aspect::ORIGINAL}, {aspect::ORIGINAL}};
+    return s[screen & 1];
 }
-inline bool reshaped() { return ds() ? shape() == aspect::STRETCHED : shape() != aspect::ORIGINAL && !game_wide(); }
+// The picture that a 3DS's bottom screen shows now was drawn with more at its sides (gl_backend.cpp's gl_bottom_wider, for WIDER): a flat one wasn't,
+// and is seen in its own shape
+inline std::atomic<bool> &bottom_wider() {
+    static std::atomic<bool> w{false};
+    return w;
+}
+inline bool reshaped(int screen) {
+    if (ds()) return shape(screen) == aspect::STRETCHED;
+    if (screen) return shape(1) == aspect::STRETCHED || (shape(1) == aspect::WIDER && bottom_wider());
+    return shape(0) != aspect::ORIGINAL && !game_wide();
+}
 // what the menus say in amber of a layout, or null
 inline const char *warning(const Layout &l) {
-    if (!wide(l) || (reshaped() && patched_wide() != 2)) return nullptr;  // (the row that made it so has said it)
+    if (!wide(l) || (reshaped(0) && patched_wide() != 2)) return nullptr;  // (the row that made it so has said it)
     return game_wide() || patched_wide() == 2 ? "16:9: this game's picture is wider than it was made for. It can show graphical glitches, mostly at the sides."
                        : "16:9: this game isn't patched for it, so the picture is only stretched.";
 }
@@ -168,29 +180,63 @@ inline bool in_shape(const Item &it) {
     const int a = it.turn & 1 ? it.r.h : it.r.w, b = it.turn & 1 ? it.r.w : it.r.h;
     return ds() || it.screen ? a * 100 > b * 130 && a * 100 < b * 137 : a * 100 > b * 163 && a * 100 < b * 170;
 }
-// A DS's screen wider, up to 16:9: as much as there is room for at its sides, both alike, without covering a screen it left free
-inline void widen(Layout &l, size_t n) {
+// A 4:3 screen wider, up to 16:9: as much as there is room for at its sides, both alike, without covering a screen it left free. both: so is the
+// other one. One laid over another has all of it, as far from the picture's edge as it was. Gives how many times wider it can be; now: and makes it so
+// (most: at most this)
+inline float widen(Layout &l, size_t n, bool both, bool now = true, float most = 16.0f / 12) {
     const Rect o = l.items[n].r;
+    const auto over = [](const Rect &p, const Rect &q) { return p.x < q.x + q.w && q.x < p.x + p.w && p.y < q.y + q.h && q.y < p.y + p.h; };
+    bool laid = !(l.items[n].turn & 1);
+    if (laid) {
+        laid = false;
+        for (size_t i = 0; i < n; i++) laid = laid || over(o, l.items[i].r);
+    }
+    if (laid) {
+        const int w = std::min({(int)(o.w * most), o.h * 16 / 9, 1280 - 2 * std::max(0, std::min(o.x, 1280 - o.x - o.w))});
+        if (w <= o.w) return 1;
+        const int left = std::max(0, o.x), right = std::max(0, 1280 - o.x - o.w), edge = std::min(left, right);
+        if (now) l.items[n].r.w = w, l.items[n].r.x = std::clamp(o.x - (w - o.w) / 2, edge, 1280 - edge - w);
+        return (float)w / o.w;
+    }
     const bool turned = l.items[n].turn & 1;
     int more = turned ? std::min({(o.w * 16 / 9 - o.h) / 2, o.y, 720 - o.y - o.h}) : std::min({(o.h * 16 / 9 - o.w) / 2, o.x, 1280 - o.x - o.w});
     for (size_t i = 0; i < l.items.size(); i++) {
         const Rect &q = l.items[i].r;
         const bool apart_x = q.x >= o.x + o.w || o.x >= q.x + q.w, apart_y = q.y >= o.y + o.h || o.y >= q.y + q.h;
         if (i == n || (!apart_x && !apart_y)) continue;
-        // (half of what is between them: the other one is widened too)
-        if (turned ? !apart_x : !apart_y) more = std::min(more, (turned ? std::max(q.y - o.y - o.h, o.y - q.y - q.h) : std::max(q.x - o.x - o.w, o.x - q.x - q.w)) / 2);
+        // (half of what is between them when the other one is widened too)
+        const int share = both || l.items[i].screen == l.items[n].screen ? 2 : 1;
+        if (turned ? !apart_x : !apart_y) more = std::min(more, (turned ? std::max(q.y - o.y - o.h, o.y - q.y - q.h) : std::max(q.x - o.x - o.w, o.x - q.x - q.w)) / share);
     }
-    if (more <= 0) return;
-    if (turned) l.items[n].r.y -= more, l.items[n].r.h += 2 * more;
-    else l.items[n].r.x -= more, l.items[n].r.w += 2 * more;
+    const int was = turned ? o.h : o.w;
+    more = std::min(more, (int)((most - 1) * was / 2 + 0.01f));
+    if (more <= 0) return 1;
+    if (now) {
+        if (turned) l.items[n].r.y -= more, l.items[n].r.h += 2 * more;
+        else l.items[n].r.x -= more, l.items[n].r.w += 2 * more;
+    }
+    return 1 + 2.0f * more / was;
 }
-inline void change_shape(Layout &l) {
+// which: the screens to change, 1 the top, 2 the bottom, 3 both
+inline void change_shape(Layout &l, int which) {
+    l.room = 1;
     if (!l.picture.empty()) return;  // (the player's picture has a place made for each screen)
+    std::vector<bool> own;
+    for (const Item &it : l.items) own.push_back(in_shape(it) && (which >> it.screen & 1));
     for (size_t i = 0; i < l.items.size(); i++) {
-        if (!in_shape(l.items[i])) continue;
-        if (ds()) widen(l, i);
+        if (!own[i]) continue;
+        if (ds()) widen(l, i, which == 3);
         else if (!l.items[i].screen) reshape(l, i, 16, 9);
     }
+    if (ds() || !(which & 2)) return;
+    // (a 3DS's bottom screen, shown twice or more: as much wider in each place, what is drawn is one picture)
+    float room = 2;
+    for (size_t i = 0; i < l.items.size(); i++)
+        if (l.items[i].screen) room = std::min(room, own[i] ? widen(l, i, false, false) : 1);
+    if (room <= 1.01f || room >= 2) return;
+    l.room = 2;
+    for (size_t i = 0; i < l.items.size(); i++)
+        if (l.items[i].screen) l.room = std::min(l.room, widen(l, i, false, true, room));
 }
 
 // the same screens in the same places
@@ -245,15 +291,33 @@ inline std::vector<Layout> &swapped_table() {
     static std::vector<Layout> t;
     return t;
 }
-inline std::vector<Layout> &shaped_table(bool swapped) {  // both forms again, in the shape that is asked for (reshaped)
-    static std::vector<Layout> t[2];
-    return t[swapped];
+inline std::vector<Layout> &shaped_table(bool swapped, int which) {  // both forms again, with other shapes (change_shape's which)
+    static std::vector<Layout> t[2][3];
+    return t[swapped][which - 1];
 }
 inline const Layout &at(int i) {
     const size_t k = (size_t)std::clamp(i, 0, count() - 1);
     const bool other = swapped() && k < swapped_table().size();
-    if (reshaped() && k < shaped_table(other).size()) return shaped_table(other)[k];
+    if (const int which = (int)reshaped(0) | (int)reshaped(1) << 1; which && k < shaped_table(other, which).size()) return shaped_table(other, which)[k];
     return other ? swapped_table()[k] : table()[k];
+}
+// how much wider a 3DS's bottom screen could be shown than its 4:3 in this layout, for WIDER (1: not at all)
+inline float bottom_room(int i) {
+    const size_t k = (size_t)std::clamp(i, 0, count() - 1);
+    const std::vector<Layout> &t = shaped_table(swapped() && k < swapped_table().size(), (int)reshaped(0) | 2);
+    return !ds() && k < t.size() ? t[k].room : 1;
+}
+// A point of the window over a 3DS's bottom screen: its own pixel. False: none of its (where more is seen at the sides there is nothing to touch)
+inline bool to_bottom(const Layout &l, int px, int py, int *sx, int *sy) {
+    const Item *b = l.bottom_at(px, py);
+    if (!b) return false;
+    b->to_screen(px, py, 320 * 8, 240, sx, sy);
+    const float x = shape(1) == aspect::WIDER ? 160 + (*sx / 8.0f - 160) * l.room : *sx / 8.0f;
+    if (x < 0 || x >= 320) return false;
+    return *sx = (int)x, true;
+}
+inline void from_bottom(const Layout &l, const Item &b, int sx, int sy, int *px, int *py) {
+    b.to_window(shape(1) == aspect::WIDER ? 160 + (int)((sx - 160) / l.room) : sx, sy, 320, 240, px, py);
 }
 inline Item swap_item(const Item &it, bool alone) {
     Item o = it;
@@ -279,17 +343,18 @@ inline void make_swapped() {
         if (s[i].items.size() != t[i].items.size()) s[i].items = t[i].items;
         for (size_t k = 0; k < t[i].items.size(); k++) s[i].items[k] = swap_item(t[i].items[k], t[i].items.size() == 1);
     }
-    for (int other = 0; other < 2; other++) {
+    for (int form = 2; form < 8; form++) {
+        const int other = form & 1, which = form >> 1;
         const std::vector<Layout> &from = other ? s : t;
-        std::vector<Layout> &to = shaped_table(other);
+        std::vector<Layout> &to = shaped_table(other, which);
         to.reserve(MAX_LAYOUTS);
         if (to.size() != from.size()) to.resize(from.size());
         for (size_t i = 0; i < from.size(); i++) {
             Layout l = from[i];
-            change_shape(l);
+            change_shape(l, which);
             Layout &o = to[i];
             if (o.name != l.name) o.name = l.name;
-            o.picture = l.picture, o.front = l.front, o.from = l.from, o.gone = l.gone;
+            o.picture = l.picture, o.front = l.front, o.from = l.from, o.gone = l.gone, o.room = l.room;
             if (o.items.size() != l.items.size()) o.items = l.items;
             else std::copy(l.items.begin(), l.items.end(), o.items.begin());
         }

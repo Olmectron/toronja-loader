@@ -167,6 +167,7 @@ void set_option(const char *key, const char *val, Saved &s, Options &o) {
     else if (!strcmp(key, "dynamic_res")) { if (v >= 0 && v <= 2) o.dyn_res = v; }
     else if (!strcmp(key, "output")) { if (output::known(v)) o.output = v; }
     else if (!strcmp(key, "aspect")) { if (v >= 0 && v < aspect::k_3ds) o.aspect = v; }
+    else if (!strcmp(key, "aspect_bottom")) { if (v >= 0 && v < aspect::k_3ds) o.aspect_bottom = v; }
     else if (!strcmp(key, "cheats")) o.cheats = v != 0;
 }
 // "--set key=value" (nx2-flow's options for the game): over what the game's file says, for this start. The file keeps what it said
@@ -313,6 +314,7 @@ void write_saved(const char *game, const Saved &s, const Options &o) {
                    "# to 75%% of it (1) or 50%% (2); 0 never\ndynamic_res = %d\n", o.dyn_res);
         fprintf(f, "# the picture sent to a television: 0 as many lines as it has, or 720, 1080 (and on a Switch 2 1440, 2160)\noutput = %d\n", o.output);
         fprintf(f, "# the top screen: 0 at its own 5:3, 1 at 16:9 with a wider view of the 3D scenes, 2 at 16:9 stretched\naspect = %d\n", o.aspect);
+        fprintf(f, "# the bottom screen, from 4:3, where the layout has room beside it: the same\naspect_bottom = %d\n", o.aspect_bottom);
         fprintf(f, "# 0: none of the game's cheats is done (sdmc:/3ds-nx/cheats/<title id>.txt)\ncheats = %d\n", (int)o.cheats);
         if (o.language_known)
             fprintf(f, "# the game's language: -1 the console's; 0 Japanese, 1 English, 2 French, 3 German, 4 Italian, 5 Spanish, 6 Chinese\n"
@@ -321,7 +323,7 @@ void write_saved(const char *game, const Saved &s, const Options &o) {
         not_asked(game);
     }
 }
-enum Row { R_RENDERER, R_SLOT, R_RES_HANDHELD, R_RES_DOCKED, R_LAYOUT, R_FPS, R_LANGUAGE, R_NEW3DS, R_LOADS, R_SECOND_CORE, R_VIEW, R_SHOW, R_FPS60, R_FSR, R_FILTER, R_CHEATS, R_SHOW_RES, R_SHOW_STATS, R_DYN_RES, R_OUTPUT, R_ASPECT, R_COUNT };
+enum Row { R_RENDERER, R_SLOT, R_RES_HANDHELD, R_RES_DOCKED, R_LAYOUT, R_FPS, R_LANGUAGE, R_NEW3DS, R_LOADS, R_SECOND_CORE, R_VIEW, R_SHOW, R_FPS60, R_FSR, R_FILTER, R_CHEATS, R_SHOW_RES, R_SHOW_STATS, R_DYN_RES, R_OUTPUT, R_ASPECT, R_ASPECT_BOTTOM, R_COUNT };
 const char *k_languages[] = {"Japanese", "English", "French", "German", "Italian", "Spanish", "Chinese (simplified)",
                              "Korean", "Dutch", "Portuguese", "Russian", "Chinese (traditional)"};
 // what the game is told with no choice of the player's (services/languages.h's pick_language): the console's, if the game has it;
@@ -937,10 +939,10 @@ Result run(const char *game, const char *game_dir, Options &o, int argc, char **
     const std::vector<Section> sections = {
 #ifdef TORONJA_DESKTOP
         {"General", {R_SLOT, R_LANGUAGE, R_FPS, R_SHOW_RES, R_LOADS, R_SECOND_CORE, R_CHEATS}},
-        {"Graphics", {R_RES_DOCKED, R_DYN_RES, R_OUTPUT, R_ASPECT, R_LAYOUT, R_FSR, R_FILTER, R_FPS60}},
+        {"Graphics", {R_RES_DOCKED, R_DYN_RES, R_OUTPUT, R_ASPECT, R_ASPECT_BOTTOM, R_LAYOUT, R_FSR, R_FILTER, R_FPS60}},
 #else
         {"General", {R_SLOT, R_LANGUAGE, R_FPS, R_SHOW_RES, R_SHOW_STATS, R_LOADS, R_SECOND_CORE, R_CHEATS}},
-        {"Graphics", {R_RENDERER, R_RES_HANDHELD, R_RES_DOCKED, R_DYN_RES, R_OUTPUT, R_ASPECT, R_LAYOUT, R_FSR, R_FILTER, R_FPS60}},
+        {"Graphics", {R_RENDERER, R_RES_HANDHELD, R_RES_DOCKED, R_DYN_RES, R_OUTPUT, R_ASPECT, R_ASPECT_BOTTOM, R_LAYOUT, R_FSR, R_FILTER, R_FPS60}},
 #endif
         {"Controls", {R_NEW3DS}},
         {"Start screen", {R_VIEW, R_SHOW}},
@@ -949,7 +951,7 @@ Result run(const char *game, const char *game_dir, Options &o, int argc, char **
     int section = 0, item = 0;  // section == n_sections: the start button
     bool in_rows = false;       // the rows on the right have the cursor (else the sections)
     static const char *k_label[R_COUNT] = {"Renderer", "Save slot", "Resolution (handheld)", k_desktop ? "Resolution" : "Resolution (docked)", "Screen layout", "Show FPS",
-                                          "Game language", "New 3DS mode", "Loads", "Second core", "This screen shows", "Show this screen", "Frames in between", "FSR 1 upscaling", "Picture filter", "Cheats", "Show resolution", "Show clocks and load", "Dynamic resolution", k_desktop ? "Picture" : "Picture to the TV", aspect::k_row};
+                                          "Game language", "New 3DS mode", "Loads", "Second core", "This screen shows", "Show this screen", "Frames in between", "FSR 1 upscaling", "Picture filter", "Cheats", "Show resolution", "Show clocks and load", "Dynamic resolution", k_desktop ? "Picture" : "Picture to the TV", aspect::k_row_top, aspect::k_row_bottom};
     auto change = [&](int row, int step) {
         switch (row) {
         case R_RENDERER:
@@ -972,6 +974,7 @@ Result run(const char *game, const char *game_dir, Options &o, int argc, char **
         case R_DYN_RES: o.dyn_res = (o.dyn_res + step + 3) % 3; break;
         case R_OUTPUT: o.output = output::step(o.output, step); break;
         case R_ASPECT: if (!layouts::game_wide()) o.aspect = (o.aspect + aspect::k_3ds + step) % aspect::k_3ds; break;
+        case R_ASPECT_BOTTOM: o.aspect_bottom = (o.aspect_bottom + aspect::k_3ds + step) % aspect::k_3ds; break;
         case R_CHEATS: o.cheats = !o.cheats; break;
         case R_SLOT: o.save_slot = (o.save_slot - 1 + step + 9) % 9 + 1; break;
         case R_LANGUAGE: {  // the console's, then each the game has, in turn (the game is told it as it starts: at once)
@@ -1010,6 +1013,7 @@ Result run(const char *game, const char *game_dir, Options &o, int argc, char **
         case R_DYN_RES: snprintf(v, size, "< %s >", dyn_res_name(o.dyn_res)); break;
         case R_OUTPUT: snprintf(v, size, "< %s >", output::name(o.output)); break;
         case R_ASPECT: snprintf(v, size, layouts::game_wide() ? "%s" : "< %s >", layouts::game_wide() ? aspect::k_3ds_patched : aspect::k_3ds_names[o.aspect]); break;
+        case R_ASPECT_BOTTOM: snprintf(v, size, "< %s >", aspect::k_3ds_bottom_names[o.aspect_bottom]); break;
         case R_CHEATS: snprintf(v, size, "%s", o.cheats ? "On" : "Off"); break;
         case R_SLOT:
             snprintf(v, size, "< %d >", o.save_slot);
@@ -1050,6 +1054,7 @@ Result run(const char *game, const char *game_dir, Options &o, int argc, char **
         case R_DYN_RES: return dyn_res_about(o.dyn_res);
         case R_OUTPUT: return output_about(o.output);
         case R_ASPECT: return layouts::game_wide() ? "Its code is changed for 16:9 already: a patch, or a mod." : aspect::about_3ds(o.aspect);
+        case R_ASPECT_BOTTOM: return aspect::about_3ds_bottom(o.aspect_bottom);
         case R_CHEATS:
             return "Off: none of the game's cheats is done. Each is turned on in the game's menu " MENU_KEYS ", under Cheats.";
         case R_SLOT:
@@ -1262,7 +1267,7 @@ Options defaults() {
     o.fps60 = fps60_mode(default_fps60) ? default_fps60 : 0;
     o.fsr = default_fsr >= 0 && default_fsr <= 3 ? default_fsr : 0;
     o.filter.clear();
-    o.dyn_res = 0, o.output = 0, o.aspect = 0;
+    o.dyn_res = 0, o.output = 0, o.aspect = o.aspect_bottom = 0;
     o.cheats = true;
     return o;
 }

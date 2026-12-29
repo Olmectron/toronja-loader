@@ -589,6 +589,9 @@ static void affine_at(const Frame2D &d, bool a, int line) {
     }
 }
 
+// the screen an engine is on (0 the top one)
+static int shown_on(const Frame2D &f, bool a) { return a == ((f.powcnt[96] & 0x8000) != 0) ? 0 : 1; }
+
 // on: the sprites of this line (sprite_lines)
 static void render_engine(const Frame2D &d, bool a, int at, u32 *dst, u32 *aux, const u64 on[2], bool cap = false, Around ar = {}) {
     static thread_local u32 aux_none[k_wide];
@@ -597,7 +600,8 @@ static void render_engine(const Frame2D &d, bool a, int at, u32 *dst, u32 *aux, 
     const bool own = at == line;  // (the screen's)
     const bool past = ar.x || ar.y;
     const int more = ar.x ? k_around_x : 0;  // (worked with: a multiple of 4)
-    beyond2d::Beyond *const mem = past && d.remember && !cap ? &memory_of(a) : nullptr;
+    const bool remembers = past && d.remember[shown_on(d, a)] && !cap;
+    beyond2d::Beyond *const mem = remembers ? &memory_of(a) : nullptr;
     for (int x = 0; ar.x && x < ar.x; x++) dst[x] = dst[W - 1 - x] = 0xff000000u;
     if (!own)
         for (int x = 0; x < W; x++) dst[x] = 0xff000000u;
@@ -653,16 +657,17 @@ static void render_engine(const Frame2D &d, bool a, int at, u32 *dst, u32 *aux, 
         const bool g3 = a && (e.dispcnt & 8) && d.has3d && d.gpu3d;
         // with the GPU's 3D: where on this line it may be (elsewhere, none)
         const bool deep = g3 && past && d.deep3d;
-        const int sx0 = !g3 ? 0 : own ? d.span3d[line][0] : deep ? 0 : 255, sx1 = !g3 ? 255 : own ? d.span3d[line][1] : deep ? 255 : 0;
+        const bool wide3d = deep || (g3 && past && d.beside3d);  // (the GPU's picture goes on past the screen's edges)
+        const int sx0 = !g3 ? 0 : own ? d.span3d[line][0] : wide3d ? 0 : 255, sx1 = !g3 ? 255 : own ? d.span3d[line][1] : wide3d ? 255 : 0;
         for (int n = 0; n < 4; n++) show[n] = (e.dispcnt >> (8 + n)) & 1;
         if (show[0]) {
             if (a && (e.dispcnt & 8) && d.has3d) bg0_3d = g3 ? maybe3d : d.fb3d + line * 256;
-            if (g3 && sx0 > sx1 && !deep) show[0] = false, bg0_3d = nullptr;  // (the GPU's 3D: nothing on this line)
+            if (g3 && sx0 > sx1 && !wide3d) show[0] = false, bg0_3d = nullptr;  // (the GPU's 3D: nothing on this line)
             if (bg0_3d && !g3 && past) {  // (the CPU's: the screen's part alone)
                 if (own) memset(mid3d, 0, sizeof mid3d), memcpy(mid3d + more, bg0_3d, 1024), bg0_3d = mid3d;
                 else bg0_3d = nullptr;
             }
-            if (!bg0_3d && !(a && (e.dispcnt & 8)) && (own || (past && d.remember && !cap && !deep))) text_bg(e, 0, line, bg[0] + more);
+            if (!bg0_3d && !(a && (e.dispcnt & 8)) && (own || (remembers && !deep))) text_bg(e, 0, line, bg[0] + more);
             else if (!bg0_3d) show[0] = false;
         }
         const int behind = deep && show[0] && bg0_3d ? e.rd16(0x08) & 3 : 4;  // (the backgrounds from this priority on are behind the scene)
@@ -773,7 +778,7 @@ static void render_engine(const Frame2D &d, bool a, int at, u32 *dst, u32 *aux, 
                 const auto fill = [&](int from, int to, bool is3) {
                     for (int x = std::max(from, 0); x < std::min(to, n_px); x++) c3[x] = is3 ? OPAQUE : 0, own3[x] = is3 ? 0x1f000000u : 0;
                 };
-                fill(0, lead, deep), fill(lead, lead + 256, false), fill(lead + sx0, lead + sx1 + 1, true), fill(lead + 256, n_px, deep);
+                fill(0, lead, wide3d), fill(lead, lead + 256, false), fill(lead + sx0, lead + sx1 + 1, true), fill(lead + 256, n_px, wide3d);
             } else {
                 for (int x = 0; x < n_px; x += 4) {
                     const u4 c = at4(bg0_3d + in + x);
@@ -839,7 +844,7 @@ static void render_engine(const Frame2D &d, bool a, int at, u32 *dst, u32 *aux, 
                 const u32 c = two ? code[i] : 0xff000000u;
                 bool any = deep || objc[i] || (flat && mem->back_seen && (known_px[i] & 1));
                 for (int n = 0; n < 4 && !any; n++) any = show[n] && !(n == 0 && bg0_3d) && bg[n][i];
-                to[x] = any ? out[i] | c : 0xff000000u;
+                to[x] = any ? out[i] | c : c & 0xff000000u;
                 if (flat && (known_px[i] & 4) && c == 0xff000000u && !objc[i]) to[x] = 0xff000000u | scale8(to[x], 7);  // (dim: not seen yet)
                 ax[x] = mix[i];
             }
@@ -1038,8 +1043,9 @@ void gpu2d_frame(Ds &d) {
     if (l3 && !f.gpu3d) memcpy(f.fb3d, l3, sizeof f.fb3d);
     if (l3 && f.gpu3d) gpu3d_see_through(f.see3d, f.span3d);
     f.around[0] = d.around[0], f.around[1] = d.around[1];
-    f.remember = d.remember;
+    f.remember[0] = d.remember[0], f.remember[1] = d.remember[1];
     f.deep3d = l3 && f.gpu3d && gpu3d_deep();
+    f.beside3d = l3 && f.gpu3d && gpu3d_beside();
     f.serial3d = l3 && !f.native3d ? gpu3d_serial() : 0;
     f.cap = 0;
     if (take) {
@@ -1136,10 +1142,9 @@ static void remember(const Frame2D &f, bool a) {
 
 // The lines of a frame, by pieces: whoever has time takes the next one, of its own engine first
 constexpr int k_piece = 16, k_first = -k_around_y, k_last = 192 + k_around_y;
-static int shown_on(const Frame2D &f, bool a) { return a == ((f.powcnt[96] & 0x8000) != 0) ? 0 : 1; }
 static bool keeps(const Frame2D &f, bool a) {
-    const Around &ar = f.around[shown_on(f, a)];
-    return f.remember && (ar.x || ar.y);
+    const int s = shown_on(f, a);
+    return f.remember[s] && (f.around[s].x || f.around[s].y);
 }
 
 void Share2D::begin(const Frame2D &frame, u32 *const o[2], u32 *const x[2]) {

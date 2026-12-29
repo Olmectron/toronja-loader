@@ -58,7 +58,7 @@ too, but if the picture doesn't follow at once it does at the next scene. Starti
 
 A layout of your own with a 16:9 top screen (`wide` at the end of its `top` line, or drawn so in the PC tool) turns the patch on too.
 
-**[Aspect ratio](Graphics.md#aspect-ratio), 16:9, wider view** in the game's menu turns the patch on too, in every layout.
+**[Aspect ratio (top)](Graphics.md#aspect-ratio), 16:9, wider view** in the game's menu turns the patch on too, in every layout.
 
 A wider picture can show glitches at the sides: that is why it is kept to those choices. The game's options have the row **16:9 for
 the top screen** to leave the patch out altogether (from nx2-flow, the option of the same name, or `--wide off`); the game is
@@ -69,4 +69,4 @@ made on the PC is.
 
 A line `wide = 1` in `layouts.txt` says the game's picture is 16:9 (a widescreen patch or mod is in): the top screen then has
 those proportions in every layout, the program's own included. Without that line a 16:9 top screen only stretches the picture,
-unless **Aspect ratio** is at **16:9, wider view**.
+unless **Aspect ratio (top)** is at **16:9, wider view**.

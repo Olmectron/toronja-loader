@@ -62,7 +62,8 @@ In the menu, **Graphics** ([all of it](Graphics.md)):
 - **Picture filter**: how the pixels are drawn: sharp, smooth, or like another screen (a tube television, a portable's LCD, a dot matrix, a painting...).
   More can be added: each is a small text file in `/3ds-nx/filters`, where a `readme.txt` says how they are written.
   On a Switch the row says which are heavy, and how much of the graphics chip's time the chosen one takes now.
-- **Aspect ratio**: 4:3, as a DS's, or 16:9 where the layout has room beside a screen (**Top only** and **Bottom only** leave the most).
+- **Aspect ratio (top)** and **Aspect ratio (bottom)**, one for each screen: 4:3, as a DS's, or 16:9 where the layout has room beside it (**Top only** and **Bottom
+  only** leave the most). For a game that is played on the bottom screen, that one alone is enough.
   - **16:9, wider view (3D)** (an experiment): 3D scenes go on past the DS's edges. What the game leaves out because a DS wouldn't show it can be missing there.
   - **16:9, wider view (3D and flat)** (an experiment): 2D scenes too. What a flat game showed before is remembered and stays around the screen; what it
     hasn't shown yet is black or dim, and the characters out there aren't seen until they come in.

@@ -21,7 +21,7 @@ int main(int argc, char **argv) {
         if (!in || fread((void *)f.get(), sizeof *f, 1, in) != 1) return 2;
         fclose(in);
         f->around[0] = ar;
-        if (const char *r = getenv("B2D_REMEMBER")) f->remember = atoi(r);
+        if (const char *r = getenv("B2D_REMEMBER")) f->remember[0] = f->remember[1] = atoi(r);
         double best = 1e9, sum_ms = 0;
         u64 h = 0xcbf29ce484222325ull;
         for (int k = 0; k < times; k++) {

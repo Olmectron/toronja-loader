@@ -7,6 +7,8 @@
 
 namespace gpu {
 std::atomic<bool> widen_on{false};  // (pica.h)
+std::atomic<float> bottom_room{1.0f};
+float bottom_now = 1;
 #ifdef __WIIU__
 u64 g_cpu_route[4];
 #endif
@@ -120,7 +122,8 @@ struct OutMap {
     s8 slot_src[24];  // attrib*4+comp in the output buffer, or -1 (=1.0)
     float widen;      // (pica.h: widen_of)
 };
-float widen_now(u32 n) { return widen_of(f24(g.regs[R::VP_W] & 0xffffff), f24(g.regs[R::VP_H] & 0xffffff), n); }
+const DrawState *cur_ds;  // the draw's
+float widen_now(u32 n) { return cur_ds ? widen_of(*cur_ds, n) : 1.0f; }
 
 void setup_outmap(OutMap &m, u32 n = g.regs[R::NUM_VERTICES]) {
     for (auto &s : m.slot_src) s = -1;
@@ -161,10 +164,22 @@ inline void load_inputs(ShaderUnit &u, u32 base, const V4 *in) {
 }
 
 // ---------------------------------------------------------------- primitive assembly
-const DrawState *cur_ds;
 
+// Nothing but vertices at the edges of the screen, or past them, and at both of them: a fade, not a thing that is by an edge (k: how much
+// narrower they were made already)
+bool from_edge_to_edge(std::initializer_list<const OutVertex *> of, float k) {
+    u32 at = 0;
+    for (const OutVertex *v : of) {
+        if (!(v->pos[3] > 0) || fabsf(v->pos[1]) < 0.998f * k * v->pos[3]) return false;
+        at |= v->pos[1] < 0 ? 1 : 2;
+    }
+    return at == 3;
+}
+const DrawState *imm_whole;  // of vertices sent one by one: what a flat triangle from edge to edge of the bottom screen has (bottom_vertex)
 void submit_triangle(const OutVertex &a, const OutVertex &b, const OutVertex &c) {
-    if (cur_ds && !cur_ds->skip) raster_triangle(cur_ds, a, b, c);
+    const DrawState *ds = cur_ds;
+    if (imm_whole && a.pos[3] == 1.0f && from_edge_to_edge({&a, &b, &c}, 1)) ds = imm_whole;
+    if (ds && !ds->skip) raster_triangle(ds, a, b, c);
 }
 
 void pa_submit(const OutVertex &v) {
@@ -536,7 +551,16 @@ void pa_reset() {
     g.pa.winding = false;
 }
 
+namespace {
+struct {  // the wider view's, for vertices sent one by one
+    const DrawState *of = nullptr, *own[3] = {};
+    u32 batch = 0, n = 0;
+    float w = 1;
+} imm_bottom;
+void bottom_vertex(float w);
+}  // namespace
 void vtx_reset_immediate() {
+    imm_bottom.of = nullptr, imm_bottom.n = 0;
     g.imm_attr = 0;
     g.imm_reset_gs = true;
     g.imm_n = 0;
@@ -561,8 +585,14 @@ void vtx_immediate_vertex() {
         OutMap m;
         setup_outmap(m, 4);  // (as few as these are, at most times)
         OutVertex v;
+        if (bottom_room.load(std::memory_order_relaxed) > 1 || bottom_now > 1) {
+            const s8 w = m.slot_src[3];
+            bottom_vertex(w >= 0 ? buf[0].v[w] : 1.0f);
+            m.widen = widen_now(4);
+        }
         map_vertex(m, buf, v);
         pa_submit(v);
+        imm_whole = nullptr;
     }
 }
 
@@ -921,6 +951,112 @@ bool gpu_draw(const Loader &L, const ShaderProgram *prog, u32 entry, u32 outmask
 }
 }  // namespace
 
+// ---------------------------------------------------------------- more of the scene at the sides of the bottom screen
+// The menu's "Aspect ratio (bottom)", 16:9 with a wider view: the bottom screen's picture is shown wider than 4:3 (bottom_room), so everything the
+// game draws for it is made as much narrower, about its middle, and what is in perspective goes on to the sides. All of the 3DS's own picture is
+// where it was, menus too, and so a touch is where it was: what was flat keeps its shape, with nothing beside it. (The top screen's wider view,
+// widen_of above, only stretches a flat picture, by 7%; it would be 33% here, in the screen that has most of the menus.)
+// Only while the game draws a scene there (bottom_now): a picture with none is drawn as ever, and shown in its own 4:3 (layouts_switch.h's
+// bottom_wider). Known from the picture before: the first one of a scene has nothing at its sides.
+namespace {
+bool bottom_scene;     // the picture being drawn has one: vertices at different depths, over all of the screen
+u32 bottom_flat_for;   // pictures since one had
+struct ScreenTarget {  // a colour buffer that a whole screen is drawn into
+    u32 addr;
+    bool bottom;
+    float mid;         // the middle of the screen across it
+};
+ScreenTarget screen_targets[16];
+u32 n_screen_targets;
+const ScreenTarget *screen_target(const DrawState &ds, bool whole, bool top) {
+    ScreenTarget *t = nullptr;
+    for (ScreenTarget &x : screen_targets)
+        if (x.addr == ds.rt.color_addr) t = &x;
+    const bool alone = ds.rt.h * 3 == ds.rt.w * 4 && ds.rt.h >= 320;  // (a buffer of the bottom screen's size)
+    if (whole || top || (!t && alone)) {
+        if (!t) t = &screen_targets[n_screen_targets++ % 16];
+        *t = {ds.rt.color_addr, !top, whole || top ? ds.vp_y + ds.vp_hh : ds.rt.h * 0.5f};
+    }
+    return t;
+}
+bool of_bottom(const DrawState &ds, const ScreenTarget **t) {  // a draw for the bottom screen; its target
+    const bool whole = ds.vp_hh >= 159 && fabsf(ds.vp_hw * 4 - ds.vp_hh * 3) < ds.vp_hh * 0.03f;
+    const bool top = ds.vp_hh >= 199 && fabsf(ds.vp_hw * 5 - ds.vp_hh * 3) < ds.vp_hh * 0.03f;
+    *t = screen_target(ds, whole, top);
+    return *t && (*t)->bottom;
+}
+bool whole_bottom(const DrawState &ds) { return ds.vp_hh >= 159 && fabsf(ds.vp_hw * 4 - ds.vp_hh * 3) < ds.vp_hh * 0.03f; }
+bool only_drawn(const DrawState &ds) {  // (no picture of the game's own in it)
+    for (int i = 0; i < 3; i++)
+        if (ds.need_tex[i] && !ds.tex[i].null_tex && ds.tex[i].face[0]) return false;
+    return true;
+}
+const DrawState *narrowed(const DrawState &ds, const ScreenTarget &t, int how) {  // a state of the draw's own (DrawState::across)
+    DrawState *own = draw_state_copy(ds);
+    own->across = (u8)how;
+    const float k = 1 / bottom_now, mid = t.mid;
+    if (how == 2) own->vp_y = mid + (ds.vp_y - mid) * k, own->vp_hh = ds.vp_hh * k;
+    const float half = whole_bottom(ds) ? ds.vp_hh : 160;
+    if (ds.scissor_mode && !(ds.sc_y1 <= mid - half && ds.sc_y2 >= mid + half)) {
+        own->sc_y1 = std::max(0, (s32)floorf(mid + (ds.sc_y1 - mid) * k + 0.01f));
+        own->sc_y2 = (s32)ceilf(mid + (ds.sc_y2 - mid) * k - 0.01f);
+    }
+    return own;
+}
+// The state for a draw: the one it has, or one of its own. at(k, v): its vertex k as the program makes it; points: none can be known (a geometry
+// shader's)
+template <class At> const DrawState *bottom_state(const DrawState *ds, u32 n, bool points, const At &at) {
+    if (ds->skip || !n || !ds->rt.color_addr || !(ds->vp_hh > 0)) return ds;
+    const ScreenTarget *t;
+    if (!of_bottom(*ds, &t)) return ds;
+    const bool whole = whole_bottom(*ds);
+    OutVertex v[6];
+    if (whole && !points && !bottom_scene && n > 6 && at(0, v[0]) && v[0].pos[3] != 1.0f)
+        for (const u32 k : {n / 2, n - 1, n / 4})
+            if (at(k, v[1]) && fabsf(v[1].pos[3] - v[0].pos[3]) > 0.01f * fabsf(v[0].pos[3])) {
+                bottom_scene = true;
+                break;
+            }
+    if (bottom_now <= 1) return ds;
+    int how = 2;  // (narrowed by its viewport, which cuts it at the edges it had)
+    if (whole && points) how = 1;
+    else if (whole) {
+        if (!at(0, v[0])) return ds;
+        bool over_all = n >= 3 && n <= 6;
+        for (u32 k = 1; k < n && over_all; k++) at(k, v[k]);
+        over_all = over_all && from_edge_to_edge({&v[0], &v[1], &v[2], &v[n > 3 ? 3 : 0], &v[n > 4 ? 4 : 0], &v[n > 5 ? 5 : 0]}, 1);
+        if (v[0].pos[3] != 1.0f) how = over_all ? 3 : 1;
+        // A lone flat rectangle over all of the screen: a fade, or a picture of the scene drawn before: as wide as the scene
+        else if (over_all && only_drawn(*ds)) return ds;
+    }
+    return narrowed(*ds, *t, how);
+}
+// The same for vertices the game sends one by one, as each comes: cur_ds, from its w
+void bottom_vertex(float w) {
+    const DrawState *const ds = cur_ds;
+    const ScreenTarget *t;
+    imm_whole = nullptr;
+    if (ds->skip || !ds->rt.color_addr || !(ds->vp_hh > 0) || !of_bottom(*ds, &t)) return;
+    const bool whole = whole_bottom(*ds);
+    if (!imm_bottom.n++) imm_bottom.w = w;
+    else if (whole && imm_bottom.n > 6 && imm_bottom.w != 1.0f && fabsf(w - imm_bottom.w) > 0.01f * fabsf(imm_bottom.w)) bottom_scene = true;
+    if (bottom_now <= 1) return;
+    if (imm_bottom.of != ds || imm_bottom.batch != draw_states_gone()) imm_bottom.of = ds, imm_bottom.batch = draw_states_gone(), imm_bottom.own[1] = imm_bottom.own[2] = nullptr;
+    const int how = whole && w != 1.0f ? 1 : 2;
+    if (!imm_bottom.own[how]) imm_bottom.own[how] = narrowed(*ds, *t, how);
+    cur_ds = imm_bottom.own[how];
+    if (whole && how == 2 && only_drawn(*ds)) imm_whole = ds;
+}
+}  // namespace
+float bottom_done() {
+    const float was = bottom_now, room = bottom_room.load(std::memory_order_relaxed);
+    bottom_flat_for = bottom_scene ? 0 : bottom_flat_for + 1;
+    bottom_now = room > 1 && (bottom_scene || (was > 1 && bottom_flat_for < 3)) ? room : 1;
+    if ((bottom_now > 1) != (was > 1)) LOG("[wide] the bottom screen's picture %s\n", bottom_now > 1 ? "has a scene: more of it at the sides" : "is flat, or shown at 4:3");
+    bottom_scene = false;
+    return was;
+}
+
 void vtx_draw(bool indexed) {
     cur_ds = draw_state();
     if (units.empty()) {
@@ -975,6 +1111,25 @@ void vtx_draw(bool indexed) {
     if (!fill_ids()) return;
 #endif
 
+#ifndef __WIIU__
+    if (bottom_room.load(std::memory_order_relaxed) > 1 || bottom_now > 1) {
+        OutMap om;
+        setup_outmap(om, n);
+        om.widen = 1;
+        const auto at = [&](u32 k, OutVertex &o) {
+            ShaderUnit &u = unit_for(0);
+            V4 in[16], buf[16];
+            load_vertex(L, idx_list[k], in);
+            load_inputs(u, R::VS, in);
+            if (const ShaderFn made = shader_jit(prog, u, g.vs.b, g.vs.i, entry)) made(&u, g.vs.b, g.vs.i);
+            else shader_run(prog, u, g.vs, entry);
+            gather_outputs(u, outmask, buf);
+            map_vertex(om, buf, o);
+            return true;
+        };
+        cur_ds = bottom_state(cur_ds, n, gsp.active, at);
+    }
+#endif
 #if defined(__WIIU__) || defined(__SWITCH__)
     auto fill_gx2_draw = [&](Gx2Draw &d) {
         d.base = L.base;

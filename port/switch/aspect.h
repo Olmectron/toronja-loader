@@ -1,11 +1,12 @@
-// The screens' proportions, the menus' "Aspect ratio": the same row, names and order in the games of every console (the 3DS's: frontend_
-// switch.cpp and launch_switch.cpp; the DS's: port/ds/switch/overlay.cpp; the Game Boys': port/gba/switch/play.cpp). First the console's own,
-// which is the usual one; then 16:9 with more of the game at the sides; last, 16:9 with the picture stretched.
+// The screens' proportions, the menus' "Aspect ratio" (a row for each screen of a 3DS and of a DS): the same rows, names and order in the
+// games of every console (the 3DS's: frontend_switch.cpp and launch_switch.cpp; the DS's: port/ds/switch/overlay.cpp; the Game Boys':
+// port/gba/switch/play.cpp). First the console's own, which is the usual one; then 16:9 with more of the game at the sides; last, 16:9
+// with the picture stretched.
 #pragma once
 
 namespace aspect {
 
-inline constexpr const char *k_row = "Aspect ratio";
+inline constexpr const char *k_row = "Aspect ratio", *k_row_top = "Aspect ratio (top)", *k_row_bottom = "Aspect ratio (bottom)";
 
 // a 3DS game's
 enum { ORIGINAL, WIDER, STRETCHED, k_3ds };
@@ -18,15 +19,28 @@ inline const char *about_3ds(int v) {
                             : "The top screen in its own shape. 16:9 fills a television or the console's screen, in every layout.";
 }
 
+inline constexpr const char *k_3ds_bottom_names[k_3ds] = {"4:3 (original)", "16:9, wider view", "16:9, stretched"};
+inline const char *about_3ds_bottom(int v) {
+    return v == WIDER     ? "The bottom screen up to 16:9 where the layout has room beside it, with more of the 3D scenes at the sides. An experiment: it can show glitches "
+                            "there. Menus and flat pictures stay as they are, and a game with only those there has nothing more to show."
+           : v == STRETCHED ? "The same picture, as wide as 16:9 where the layout has room beside the bottom screen: Bottom only has the most."
+                            : "The bottom screen in its own shape. 16:9 uses the room a layout has beside it: Bottom only has the most.";
+}
+
 // a DS game's
 enum { DS_ORIGINAL, DS_WIDER_3D, DS_WIDER, DS_STRETCHED, k_ds };
 inline constexpr const char *k_ds_names[k_ds] = {"4:3 (original)", "16:9, wider view (3D)", "16:9, wider view (3D and flat)", "16:9, stretched"};
-inline const char *about_ds(int v) {
-    return v == DS_WIDER_3D ? "More of the 3D scenes around the screens, wherever the layout has room. An experiment: at the edges a game can leave out what a DS wouldn't show."
+inline const char *about_ds(int v, bool bottom) {
+    return v == DS_WIDER_3D ? bottom ? "More of the 3D scenes around the bottom screen, wherever the layout has room. An experiment: at the edges a game can leave out what a DS "
+                                       "wouldn't show."
+                                     : "More of the 3D scenes around the top screen, wherever the layout has room. An experiment: at the edges a game can leave out what a DS "
+                                       "wouldn't show."
            : v == DS_WIDER  ? "An experiment: a flat game's surroundings too, as it showed them before. What it hasn't shown yet is black, and who is out there isn't seen "
                               "until they come in."
-           : v == DS_STRETCHED ? "The same picture, as wide as 16:9 where the layout has room beside a screen: Top only and Bottom only have the most."
-                               : "The screens in their own shape. 16:9 uses the room a layout has beside them: Top only and Bottom only have the most.";
+           : v == DS_STRETCHED ? bottom ? "The same picture, as wide as 16:9 where the layout has room beside the bottom screen: Bottom only has the most."
+                                        : "The same picture, as wide as 16:9 where the layout has room beside the top screen: Top only has the most."
+           : bottom ? "The bottom screen in its own shape. 16:9 uses the room a layout has beside it: Bottom only has the most."
+                    : "The top screen in its own shape. 16:9 uses the room a layout has beside it: Top only has the most.";
 }
 
 // a Game Boy's: 0, the wider views (how much is seen), and stretched

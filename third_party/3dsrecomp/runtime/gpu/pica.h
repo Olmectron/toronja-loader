@@ -365,6 +365,7 @@ struct DrawState {
     bool clip_enable;
     float clip[4];
     u32 attr_groups;
+    u8 across = 0;  // the bottom screen's wider view (vertex.cpp's bottom_state): 1 the draw is narrowed by its vertices, 3 the same for a rectangle over all of it, 2 its viewport was
     RTConfig rt;
     bool skip;  // nothing can be drawn (alpha test never, gas mode, ...)
 
@@ -472,6 +473,8 @@ void pa_reconfigure(u32 topology);
 void pa_reset();
 
 DrawState *draw_state();  // current draw state (builds it and handles batch breaks)
+DrawState *draw_state_copy(const DrawState &ds);  // one of a draw's own, to change: it lives as long as the batch's
+u32 draw_states_gone();                           // how many times those have gone, with their batch
 // More of the scene at the sides than a 3DS shows (an option of the port's menu, for a top screen shown at 16:9 instead of 5:3): what a
 // game draws in perspective is made narrower across the top screen, in every target of its proportions (turned a quarter: 3 by 5), so that
 // once shown wider it has its shape and more comes in at the sides. A flat picture (a w of 1: menus, backdrops, effects over all of the
@@ -484,7 +487,15 @@ inline float widen_of(float vp_hw, float vp_hh, u32 n) {
     if (!widen_on.load(std::memory_order_relaxed) || !(vp_hh > 0) || fabsf(vp_hw * 5 - vp_hh * 3) >= vp_hh * 0.03f) return 1.0f;
     return n > 6 ? k_widen : -k_widen;
 }
-// a vertex's place across the top screen (gl_backend.cpp's vp_shader writes the same for the GPU's programs)
+// The bottom screen's (another option, for a layout with room beside it): vertex.cpp's bottom_state
+extern std::atomic<float> bottom_room;  // how much wider than its 4:3 it may be shown: 1 not at all, 4/3 at 16:9
+extern float bottom_now;                // (the GPU thread's) how much more the picture being drawn now has: 1, or the room there was when it began
+float bottom_done();                    // that picture is finished (its transfer to the screen): how much more it has, and the next one begins
+inline float widen_of(const DrawState &ds, u32 n) {
+    if (!ds.across) return widen_of(ds.vp_hw, ds.vp_hh, n);
+    return ds.across == 2 ? 1.0f : ds.across == 1 ? 1 / bottom_now : -1 / bottom_now;
+}
+// a vertex's place across the screen (gl_backend.cpp's vp_shader writes the same for the GPU's programs)
 inline float widened(float y, float w, float k) {
     if (w == 1.0f) return y;
     const float to = y * fabsf(k);

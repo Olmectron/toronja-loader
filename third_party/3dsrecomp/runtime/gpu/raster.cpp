@@ -716,6 +716,13 @@ DrawState *draw_state() {
     return g.ds;
 }
 
+static u32 states_gone;
+u32 draw_states_gone() { return states_gone; }
+DrawState *draw_state_copy(const DrawState &ds) {
+    batch.states.push_back(std::make_unique<DrawState>(ds));
+    return batch.states.back().get();
+}
+
 void raster_begin_draw(const DrawState *) {}
 
 #ifdef __WIIU__  // GX2 does clipping and rasterization; only the batching below is shared
@@ -1723,7 +1730,7 @@ void raster_flush() {
         for (auto &b : batch.bins) b.clear();
     }
 #endif
-    batch.states.clear();
+    batch.states.clear(), states_gone++;
     g.ds = nullptr;
     g.ds_version = 0;
 }

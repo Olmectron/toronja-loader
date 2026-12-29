@@ -158,6 +158,7 @@ static struct {
     bool mods = true;      // mods = 0|1: sdmc:/3ds-nx/mods/<title id>/romfs/ files over the game's (runtime/services/fs.cpp)
     bool shader_bar = true;  // shader_bar = 0|1: a bar at the bottom while shaders are made during the game (what a stutter then is)
     int aspect = 0;        // the top screen's proportions (aspect.h, layouts::shape): 5:3, 16:9 with a wider view, 16:9 stretched
+    int aspect_bottom = 0; // and the bottom one's, from 4:3
     int output = 0;        // the lines of the picture sent to a television: 0 its own (gl_backend.cpp's output_size)
     int dyn_res = 0;       // dynamic resolution (gl_backend.cpp's dyn_step): 0 off, 1 down to 75% of the one chosen, 2 down to 50%
     // Nothing here changes the console's clocks (the user, 2026-12-09: left to the tools that exist, sys-clk and the like; the menu had
@@ -224,6 +225,7 @@ static void read_config() {
         else if (k == "shader_bar") cfg.shader_bar = atoi(val) != 0;
         else if (k == "dynamic_res") cfg.dyn_res = std::clamp(atoi(val), 0, 2);
         else if (k == "aspect") cfg.aspect = std::clamp(atoi(val), 0, aspect::k_3ds - 1);
+        else if (k == "aspect_bottom") cfg.aspect_bottom = std::clamp(atoi(val), 0, aspect::k_3ds - 1);
         else if (k == "output") cfg.output = output::known(atoi(val)) ? atoi(val) : 0;
         else if (k == "shader_wait") cfg.shader_wait = shader_wait_file = std::clamp(atoi(val), 0, 4);
         else if (k == "shader_wait_ms") cfg.shader_wait_ms = std::clamp(atoi(val), 1, 100);
@@ -240,6 +242,8 @@ namespace gpu {
 void gl_set_scale(u32 handheld, u32 docked);  // gl_backend.cpp
 void gl_set_output(int lines);                // gl_backend.cpp: the picture sent to a television; 0 its own size
 extern std::atomic<bool> widen_on;           // pica.h: more of the 3D scenes at the sides
+extern std::atomic<float> bottom_room;       // the bottom screen's: how much wider it may be shown
+float gl_bottom_wider(u32 vaddr);            // how much wider than its 4:3 the picture there was drawn
 int gl_output_lines();                       // and what it is now
 void gl_overlay_bounds(int x0, int y0, int x1, int y1);  // gl_backend.cpp: what of the overlay isn't clear
 void gl_set_picture(const unsigned *px, unsigned serial, bool front);  // gl_backend.cpp: what the layout has around the screens
@@ -565,7 +569,7 @@ static const char *k_language_names[] = {"Japanese", "English", "French", "Germa
 // one's rows on the right, a few lines about the row. Every option is the game's own (launch_switch.cpp keeps them in
 // sdmc:/3ds-nx/launch/<game>.txt).
 enum MenuItem {
-    M_RES_HANDHELD, M_RES_DOCKED, M_DYN_RES, M_OUTPUT, M_ASPECT, M_FSR, M_FILTER, M_LAYOUT, M_EDIT, M_NEW_LAYOUT, M_FPS, M_SHADER_BAR, M_LANGUAGE, M_SHARE, M_RESTORE,
+    M_RES_HANDHELD, M_RES_DOCKED, M_DYN_RES, M_OUTPUT, M_ASPECT, M_ASPECT_BOTTOM, M_FSR, M_FILTER, M_LAYOUT, M_EDIT, M_NEW_LAYOUT, M_FPS, M_SHADER_BAR, M_LANGUAGE, M_SHARE, M_RESTORE,
     M_EFFECTS, M_VSHADERS, M_PRECISE, M_LOGFRAME, M_SHADER_WAIT,
     M_LOG_LEVEL,  // the log: normal, detailed, crashes only (rt.h's rt_log_set_level)
     M_SHOW_RES, M_SHOW_STATS,  // readings under the frame rate while the game plays: the resolution; the clocks and their load
@@ -609,7 +613,7 @@ static const char *search_note;               // what went wrong with the last o
 static std::vector<int> section_items(int section) {
     switch (section) {
     case S_GENERAL: return {M_FPS, M_SHOW_RES, M_SHOW_STATS, M_LOADS, M_SHADER_BAR, M_LANGUAGE, M_COINS, M_RESTORE};
-    case S_GRAPHICS: return {M_RES_HANDHELD, M_RES_DOCKED, M_DYN_RES, M_OUTPUT, M_ASPECT, M_FSR, M_FILTER, M_FPS60};
+    case S_GRAPHICS: return {M_RES_HANDHELD, M_RES_DOCKED, M_DYN_RES, M_OUTPUT, M_ASPECT, M_ASPECT_BOTTOM, M_FSR, M_FILTER, M_FPS60};
     case S_SCREENS: {
         std::vector<int> v = {M_LAYOUT, M_EDIT, M_NEW_LAYOUT};
         if (layout_index == layouts::overlay_at()) v.insert(v.begin() + 1, {M_OVER_SIZE, M_OVER_OPACITY, M_OVER_CORNER});
@@ -788,6 +792,7 @@ static std::string menu_value(int item) {
     case M_S_FIRST: case M_S_ANY: case M_S_EQUAL: case M_S_CHANGED: case M_S_SAME: case M_S_MORE: case M_S_LESS: case M_S_NEW: return "press A";
     case M_DYN_RES: return std::string("< ") + launch::dyn_res_name(cfg.dyn_res) + " >";
     case M_ASPECT: return layouts::game_wide() ? aspect::k_3ds_patched : std::string("< ") + aspect::k_3ds_names[cfg.aspect] + " >";
+    case M_ASPECT_BOTTOM: return std::string("< ") + aspect::k_3ds_bottom_names[cfg.aspect_bottom] + " >";
     case M_OUTPUT: return std::string("< ") + output::name(cfg.output) + " >";
     case M_FILTER: return "< " + filters::list()[(size_t)filters::named(cfg.filter)].name + " >";
     case M_FSR: return std::string("< ") + launch::fsr_name(cfg.fsr) + " >";
@@ -829,7 +834,7 @@ static std::string menu_value(int item) {
 }
 static std::string menu_label(int item) {
     static const char *const k[] = {
-        "Resolution (handheld)", k_desktop ? "Resolution" : "Resolution (docked)", "Dynamic resolution", k_desktop ? "Picture" : "Picture to the TV", aspect::k_row, "FSR 1 upscaling", "Picture filter", "Screen layout", "Edit this layout", "Make a new layout", "Show FPS", "Shader compile bar", "Game language",
+        "Resolution (handheld)", k_desktop ? "Resolution" : "Resolution (docked)", "Dynamic resolution", k_desktop ? "Picture" : "Picture to the TV", aspect::k_row_top, aspect::k_row_bottom, "FSR 1 upscaling", "Picture filter", "Screen layout", "Edit this layout", "Make a new layout", "Show FPS", "Shader compile bar", "Game language",
         "Share screens", "Restore default options", "GPU effects", "Vertex shaders", "Exact vertex depth", "Log one frame (bug report)",
         "Shader compile", "Log", "Show resolution", "Show clocks and load", "Local play", "Loads", "One eye (3D games)", "Second core",
         "Start screen shows", "New 3DS (C-stick)", "Frames in between", "Cheats", "Search the memory", "Kind of number", "Value",
@@ -873,6 +878,7 @@ static std::string menu_about(int item) {
     case M_RES_DOCKED: return k_desktop ? "How many times the 3DS's 400x240 the game is drawn at." : "How many times the 3DS's 400x240 the game is drawn at with the console in its dock.";
     case M_DYN_RES: return launch::dyn_res_about(cfg.dyn_res);
     case M_ASPECT: return layouts::game_wide() ? "Its code is changed for 16:9 already: a patch, or a mod." : aspect::about_3ds(cfg.aspect);
+    case M_ASPECT_BOTTOM: return aspect::about_3ds_bottom(cfg.aspect_bottom);
     case M_OUTPUT: return launch::output_about(cfg.output);
     case M_FILTER: {
         static std::string s;
@@ -1410,7 +1416,7 @@ static void save_game_options() {
     o.start_view = cfg.start_view;
     o.fps60 = cfg.fps60;
     o.fsr = cfg.fsr, o.filter = cfg.filter;
-    o.dyn_res = cfg.dyn_res, o.output = cfg.output, o.aspect = cfg.aspect;
+    o.dyn_res = cfg.dyn_res, o.output = cfg.output, o.aspect = cfg.aspect, o.aspect_bottom = cfg.aspect_bottom;
     o.cheats = cfg.cheats;
     o.language = g_settings.language, o.language_known = true;
     o.save_slot = kernel::g_save_slot;
@@ -1425,10 +1431,10 @@ static void set_filter() {
     gpu::gl_set_filter(i < filters::PLAIN ? "" : filters::list()[(size_t)i].text);
 }
 
-// the top screen's proportions, to the layouts (what the GPU draws follows them: wide_follow_layout)
+// the screens' proportions, to the layouts (what the GPU draws follows them: wide_follow_layout)
 static void use_aspect() {
     if (editor().active) return;
-    layouts::shape() = cfg.aspect, overlay_dirty = true;
+    layouts::shape(0) = cfg.aspect, layouts::shape(1) = cfg.aspect_bottom, overlay_dirty = true;
 }
 
 // every option of the game back to its default: what launch::defaults() says, the language the console's
@@ -1455,7 +1461,7 @@ static void restore_defaults() {
     cfg.filter = d.filter, set_filter();
     cfg.dyn_res = d.dyn_res, gpu::gl_set_dynamic_res(cfg.dyn_res);
     cfg.output = d.output, gpu::gl_set_output(cfg.output);
-    cfg.aspect = d.aspect, use_aspect();
+    cfg.aspect = d.aspect, cfg.aspect_bottom = d.aspect_bottom, use_aspect();
     r3_layouts = d.r3_layouts;
     precise_choice = d.precise_choice;
     cfg.shader_wait = shader_wait_file, gpu::gl_set_shader_wait(cfg.shader_wait, cfg.shader_wait_ms);
@@ -1680,6 +1686,7 @@ static bool menu_input(u64 down, bool toggle, int tx, int ty) {
         case M_FPS60: cfg.fps60 = launch::fps60_step(cfg.fps60, step), gpu::gl_fps60_set(cfg.fps60); break;
         case M_DYN_RES: cfg.dyn_res = (cfg.dyn_res + step + 3) % 3, gpu::gl_set_dynamic_res(cfg.dyn_res); break;
         case M_ASPECT: if (!layouts::game_wide()) cfg.aspect = (cfg.aspect + aspect::k_3ds + step) % aspect::k_3ds, use_aspect(); break;
+        case M_ASPECT_BOTTOM: cfg.aspect_bottom = (cfg.aspect_bottom + aspect::k_3ds + step) % aspect::k_3ds, use_aspect(); break;
         case M_OUTPUT: cfg.output = output::step(cfg.output, step), gpu::gl_set_output(cfg.output); break;
         case M_FILTER: {
             const int i = filters::next_3ds(filters::named(cfg.filter), step);
@@ -2086,18 +2093,12 @@ static void hid_thread() {
         HidTouchScreenState ts{};
         if (hidGetTouchScreenStates(&ts, 1) && ts.count > 0) {
             const int px = (int)ts.touches[0].x, py = (int)ts.touches[0].y;
-            if (const layouts::Item *b = lay.bottom_at(px, py)) {
-                int sx, sy;
-                b->to_screen(px, py, 320, 240, &sx, &sy);  // (a turned screen: its own pixel)
-                touch = true, tx = (u16)sx, ty = (u16)sy;
-            }
+            if (int sx, sy; layouts::to_bottom(lay, px, py, &sx, &sy)) touch = true, tx = (u16)sx, ty = (u16)sy;
         }
 #ifdef __SWITCH2__
         if (R_SUCCEEDED(mouse_rc)) {
             padPointerUpdate(&mouse, &pad);
-            if (const layouts::Item *b = mouse.engaged ? lay.bottom_at(mouse.x, mouse.y) : nullptr) {
-                int mx, my;
-                b->to_screen(mouse.x, mouse.y, 320, 240, &mx, &my);
+            if (int mx, my; mouse.engaged && layouts::to_bottom(lay, mouse.x, mouse.y, &mx, &my)) {
                 if (!pointer_on) {  // (the cross shown where it points, for two seconds after it last moved)
                     pointer_x = mx, pointer_y = my, pointer_fx = (float)mx, pointer_fy = (float)my;
                     if (mouse.delta_x || mouse.delta_y || padPointerGetButtons(&mouse)) pointer_until = g_frame + 120;
@@ -2445,7 +2446,9 @@ static void blit(const u32 *src, int src_w, const Rect &r, u32 *fb, u32 fb_strid
 }
 
 // which layout is shown, and in which shape: a number for the pictures to know that it changed
-static int layout_look() { return layout_index | layouts::shape() << 8 | (int)layouts::swapped() << 12; }
+static int layout_look() {
+    return layout_index | layouts::shape(0) << 8 | layouts::shape(1) << 10 | (int)layouts::swapped() << 12 | (int)layouts::bottom_wider() << 13;
+}
 static std::atomic<u64> presented{0};  // frames handed to the screen (the watchdog's count)
 static u32 held_swaps;                 // the game's frame picture 3 is (gl_fps60_hold), by its number
 static std::mutex present_m;
@@ -2564,8 +2567,9 @@ static bool display_120(bool) { return false; }
 // the screens as they are now, or with one of the 60 fps option's pictures on the top one (slot)
 static void gl_present_now(int slot) {
     const bool pointer_on = g_frame < pointer_until;
-    const Layout &lay = layouts::at(layout_index);
     const kernel::FramebufferInfo fb[2] = {kernel::gsp_framebuffer(0), kernel::gsp_framebuffer(1)};
+    layouts::bottom_wider() = gpu::gl_bottom_wider(fb[1].addr_left) > 1.01f;
+    const Layout &lay = layouts::at(layout_index);
     int rects[layouts::MAX_ITEMS][7], nrects = 0;  // each: the screen, where it goes, its opacity in per cent, its quarter turns
     for (const layouts::Item &it : lay.items)
         if (nrects < layouts::MAX_ITEMS) {
@@ -2575,7 +2579,7 @@ static void gl_present_now(int slot) {
     const int widths[2] = {400, 320};
     int cross[2];
     const layouts::Item *b = pointer_on ? lay.bottom() : nullptr;
-    if (b) b->to_window(pointer_x, pointer_y, 320, 240, &cross[0], &cross[1]);
+    if (b) layouts::from_bottom(lay, *b, pointer_x, pointer_y, &cross[0], &cross[1]);
     {  // the picture's name: the frame of the game it is, or the made one before that frame (picture 3: the frame kept last)
         static u64 shown = ~0ull;
         const u64 sw = kernel::gsp_swaps(0), id = slot < 0 ? sw << 2 : slot == 3 ? (u64)held_swaps << 2 : sw << 2 | (u64)(slot + 1);
@@ -2852,7 +2856,8 @@ static std::vector<WideWordNow> wide_words;
 static void wide_follow_layout() {
     static int applied = -1;
     const int l = layout_index;
-    const bool wider = layouts::shape() == aspect::WIDER && !layouts::game_wide() && l >= 0 && l < layouts::count() && layouts::wide(layouts::at(l));
+    gpu::bottom_room = layouts::shape(1) == aspect::WIDER && gpu::metal_active() ? layouts::bottom_room(l) : 1.0f;
+    const bool wider = layouts::shape(0) == aspect::WIDER && !layouts::game_wide() && l >= 0 && l < layouts::count() && layouts::wide(layouts::at(l));
     if (wide_words.empty()) {
         if (gpu::widen_on.exchange(wider) != wider) LOG("[wide] more of the 3D scenes at the sides: %s (layout %d)\n", wider ? "on" : "off", l);
         return;
@@ -3616,7 +3621,7 @@ int main(int argc, char **argv) {
         o.precise = precise_position, o.gpu_effects = cfg.gpu_effects, o.gpu_vs = cfg.gpu_vs, o.shader_bar = cfg.shader_bar;
         o.second_core_game = second_core_game;
         o.dyn_res = cfg.dyn_res;
-        o.output = cfg.output, o.aspect = cfg.aspect;
+        o.output = cfg.output, o.aspect = cfg.aspect, o.aspect_bottom = cfg.aspect_bottom;
         const launch::Result r = launch::run(game_name(), dir.c_str(), o, argc, argv);
         boot_stage(r == launch::Result::Start ? "launch screen: start" : r == launch::Result::Leave ? "launch screen: the other renderer" : "launch screen: left");
         if (r == launch::Result::Quit) {
@@ -3648,7 +3653,7 @@ int main(int argc, char **argv) {
         cfg.fps60 = o.fps60;
         cfg.fsr = o.fsr, cfg.filter = o.filter;
         cfg.dyn_res = o.dyn_res;
-        cfg.output = o.output, cfg.aspect = o.aspect, use_aspect();
+        cfg.output = o.output, cfg.aspect = o.aspect, cfg.aspect_bottom = o.aspect_bottom, use_aspect();
         cfg.cheats = o.cheats;
         cfg.new_3ds = new_3ds_started = o.new_3ds != 0;
         kernel::set_new_3ds(cfg.new_3ds);  // (before the game asks)

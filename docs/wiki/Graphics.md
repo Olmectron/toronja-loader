@@ -96,22 +96,26 @@ vec3 filter_at(vec2 p) {
 
 ## Aspect ratio
 
-The shape of the game's screen, the same row for every console's games. Its own shape is the usual one; the others fill a 16:9 screen in two ways:
+The shape of the game's screen, the same for every console's games. 3DS and DS games have a row for each screen, **Aspect ratio (top)** and
+**Aspect ratio (bottom)**, so that a game that is played on the bottom screen can have only that one at 16:9. Its own shape is the usual one; the others fill a 16:9
+screen in two ways:
 
 | | 3DS | DS | Game Boys |
 |---|---|---|---|
-| The original | **5:3 (original)** | **4:3 (original)** | **3:2 (original)**, **10:9 (original)** |
+| The original | **5:3 (original)**, **4:3 (original)** below | **4:3 (original)** | **3:2 (original)**, **10:9 (original)** |
 | More of the game at the sides | **16:9, wider view** | **16:9, wider view (3D)**, or **(3D and flat)** | **16:9, wider view**, and up to 640x360 |
 | The same picture, wider | **16:9, stretched** | **16:9, stretched** | **16:9, stretched**, **4:3, stretched** |
 
 **The wider view is an experiment and can show glitches at the sides**: a game leaves out what its own console wouldn't show, so things can be missing there, or
 appear all of a sudden. If a game looks wrong, choose another.
 
-- **3DS**: the top screen is 16:9 in every layout, and 3D scenes show more at its sides. Menus and flat pictures are stretched a little. A game with a
+- **3DS, top**: the top screen is 16:9 in every layout, and 3D scenes show more at its sides. Menus and flat pictures are stretched a little. A game with a
   [16:9 patch](Mods.md#169-for-the-top-screen) uses it, which looks better. A game whose code is already changed for 16:9 has nothing to choose.
-- **DS**: where the [layout](Screen-layouts.md) leaves room beside a screen, or above and under it; **Top only** and **Bottom only** leave the most. With **3D and
-  flat**, 2D scenes too: what the game showed before stays around the screen, what it hasn't shown yet is black, and the characters out there aren't seen until they
-  come in.
+- **3DS, bottom**: up to 16:9 where the [layout](Screen-layouts.md) leaves room beside the bottom screen; **Bottom only** leaves the most. The wider view is for the 3D
+  scenes some games have there: menus, maps and flat pictures stay as they are, at 4:3. **Stretched** widens anything.
+- **DS**: where the layout leaves room beside a screen, or above and under it; **Top only** and **Bottom only** leave the most. With **3D and flat**, 2D scenes too, and
+  the flat places some games draw with the 3D: what the game showed before stays around the screen, what it hasn't shown yet is black, and the characters out there
+  aren't seen until they come in.
 - **Game Boys**: the places already seen stay drawn around the screen. For games seen from above and the like.
 
 Screens with [a picture around them](Screen-layouts.md) keep their shape in 3DS and DS games.

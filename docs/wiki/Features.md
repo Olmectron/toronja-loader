@@ -57,7 +57,7 @@ All are plain files: where they are, and how to bring yours from a 3DS or anothe
 - **Texture packs** in Citra's and Azahar's format.
 - **Cheats** in the usual text format, each turned on in the game's menu, and a search of the game's memory to make
   your own.
-- **16:9** for the games of every console: more of the game at the sides (an experiment), or the picture stretched.
+- **16:9** for the games of every console: more of the game at the sides (an experiment), or the picture stretched. In 3DS and DS games, each screen its own.
 - **16:9 patches** inside the program for some 3DS games: two more layouts, and the patch is on in those, and in every layout with **16:9, wider view**.
 
 How each is laid out, and which wins: [Mods, textures, cheats and layouts](Mods.md).

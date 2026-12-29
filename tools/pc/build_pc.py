@@ -8,7 +8,7 @@ import argparse, concurrent.futures, glob, hashlib, os, subprocess, sys
 
 ROOT = os.path.abspath(os.path.dirname(__file__) + '/../..').replace('\\', '/')
 RT, PORT = ROOT + '/third_party/3dsrecomp/runtime', ROOT + '/port'
-VERSION = '0.4.5'
+VERSION = '0.4.6'
 SKIP = {'frontend.cpp', 'main.cpp', 'host_sdl.cpp', 'watch.cpp'}
 FRONTEND = ['frontend_switch', 'picture', 'games_menu', 'launch_switch', 'prepare_game', 'gl_backend', 'banner_gl', 'audio_switch']  # of port/switch
 

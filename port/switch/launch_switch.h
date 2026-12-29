@@ -67,6 +67,7 @@ struct Options {
     int dyn_res;  // dynamic resolution (gl_backend.cpp's dyn_step): 0 off, 1 down to 75% of the resolution chosen, 2 down to 50%
     int output;   // the lines of the picture sent to a television (gl_backend.cpp's output_size): 0 the television's own, or 720, 1080, 1440, 2160
     int aspect;   // the top screen's proportions (aspect.h): 0 5:3, 1 16:9 with a wider view, 2 16:9 stretched
+    int aspect_bottom;  // and the bottom one's, from 4:3
     bool cheats;  // the cheats the player turned on are done (cheats.cpp); false: none is, and each keeps its choice
 };
 // The start_view of a game that never chose: the builder's choice for this game (build_switch.py --start-view; frontend_switch.cpp

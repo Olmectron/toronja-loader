@@ -2,6 +2,7 @@
 // screen) and the rendering engine, in software here: depth, textures in all seven formats, vertex colours, toon and highlight,
 // alpha test and blending. The picture is made at VBlank after the game's SWAP_BUFFERS and shown as engine A's BG0.
 #include "ds.h"
+#include "beyond3d.h"
 #include "nap.h"
 
 #include <algorithm>
@@ -91,7 +92,9 @@ struct G3 {
     int vx1 = 0, vy1 = 0, vx2 = 255, vy2 = 191;
     Around around;      // how far past the screen the scene being made goes
     Around around_was;  // and the finished one
+    bool flat_too;      // what is flat goes past the screen's edges too: the last picture was a flat place (beyond3d.h)
     int beyond = 0;     // its polygons that are wholly out of the screen: the game isn't told of them
+    int beyond_was = 0; // and the finished one's
     // tests
     bool box_result = false;
     s32 pos_result[4] = {};
@@ -322,8 +325,8 @@ static int clip_against(const Vertex *in, int n, Vertex *out, int axis, float si
 // as far as is asked; the rest (what a game places on the screen itself, a part of it with a view of its own) as the DS does
 static bool in_perspective() { return g.proj[3] | g.proj[7] | g.proj[11]; }
 static float reach(int axis) {
-    if (axis == 0) return g.around.x && !g.vx1 && g.vx2 == 255 && in_perspective() ? 1 + g.around.x / 128.f : 1.f;
-    if (axis == 1) return g.around.y && !g.vy1 && g.vy2 == 191 && in_perspective() ? 1 + g.around.y / 96.f : 1.f;
+    if (axis == 0) return g.around.x && !g.vx1 && g.vx2 == 255 && (g.flat_too || in_perspective()) ? 1 + g.around.x / 128.f : 1.f;
+    if (axis == 1) return g.around.y && !g.vy1 && g.vy2 == 191 && (g.flat_too || in_perspective()) ? 1 + g.around.y / 96.f : 1.f;
     return 1.f;
 }
 
@@ -1092,6 +1095,34 @@ static Frame3D *snaps;
 static u32 serial = 0;
 
 namespace {
+beyond3d::Beyond flat_places;
+// A flat picture: the places made of squares it has are kept, and what is known past the screen's edges is added to it
+void add_beside(Ds &d, Frame3D &f) {
+    const int s = (d.powcnt1 & 0x8000) ? 0 : 1;  // (the screen it is on)
+    f.beside = false;
+    if (f.deep || !f.textured || d.cpu3d || d.capturing || !d.remember[s] || !(d.around[s].x || d.around[s].y) || !(f.around.x || f.around.y)) return void(flat_places.active = false);
+    static std::vector<u8> grid;
+    const int was = f.npolys;
+    flat_places.learn(f, f.around, grid);
+    f.beside = flat_places.more;
+    if (!g.beyond_was) return;
+    // (what the game puts past the edges that isn't such a place: not seen on a DS, and it may be there to be out of sight)
+    int n = 0;
+    for (int i = 0; i < f.npolys; i++) {
+        const Poly3D &p = f.polys[i];
+        bool in = i >= was || grid[(size_t)i];
+        if (!in) {
+            float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
+            for (int k = 0; k < p.nv; k++) x0 = std::min(x0, p.v[k][0]), x1 = std::max(x1, p.v[k][0]), y0 = std::min(y0, p.v[k][1]), y1 = std::max(y1, p.v[k][1]);
+            in = x1 > 0 && x0 < 256 && y1 > 0 && y0 < 192;
+        }
+        if (!in) continue;
+        if (n != i) f.polys[n] = p;
+        n++;
+    }
+    f.npolys = n;
+}
+
 void snapshot(Ds &d, u16 disp3d, bool wbuf) {
     Frame3D &f = snaps[(serial + 1) & 3];
     f.serial = 0;  // (being written)
@@ -1130,6 +1161,7 @@ void snapshot(Ds &d, u16 disp3d, bool wbuf) {
         for (int i = 0; i < 8; i++) slot(f.pal + i * 0x4000, 0x4000, d.map_texpal[i], f.pal_from[i], f.pal_stamp[i]);
         f.textures = all;
     }
+    add_beside(d, f);
     __atomic_store_n(&f.serial, serial + 1, __ATOMIC_RELEASE);
     serial++;
 }
@@ -1137,6 +1169,7 @@ void snapshot(Ds &d, u16 disp3d, bool wbuf) {
 
 u32 gpu3d_serial() { return g.have_picture ? serial : 0; }
 bool gpu3d_deep() { return g.have_picture && snaps[serial & 3].deep; }
+bool gpu3d_beside() { return g.have_picture && snaps[serial & 3].beside; }
 
 void gpu3d_see_through(u8 *lines, u8 (*span)[2]) {
     const Frame3D &f = snaps[serial & 3];
@@ -1186,6 +1219,7 @@ void gpu3d_reset(Ds &d) {
     g.ncmds = 0, g.nparams = 0, g.cur = 0;
     g.have_picture = false;
     g.swap_pending = g.late = false;
+    flat_places.forget();
 }
 
 static void port_word(u32 cmd, u32 v) {  // a write to a command's own port
@@ -1462,8 +1496,9 @@ void gpu3d_vblank(Ds &d) {
     d.swaps3d++;
     g.render_polys.swap(g.polys);
     g.polys.clear();
-    g.vertex_count = 0, g.beyond = 0;
+    g.vertex_count = 0, g.beyond_was = g.beyond, g.beyond = 0;
     g.around_was = g.around;
+    g.flat_too = flat_places.active;
     g.around = {std::max(d.around[0].x, d.around[1].x), std::max(d.around[0].y, d.around[1].y)};
     g.render_swap = g.swap_param;
     g.late = true;

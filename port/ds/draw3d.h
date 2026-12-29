@@ -105,7 +105,7 @@ template <class F> u32 corners(const Frame3D &f, Corner *pv, u32 most, std::vect
     // a flat polygon from one side of the screen to the other, in a scene: what darkens it all, or a backdrop. It goes to the new sides too
     auto spread = [&](const Poly3D &p, bool on[2]) {
         on[0] = on[1] = false;
-        if (!p.flat || !f.deep) return;
+        if (!p.flat || !(f.deep || f.beside)) return;
         for (int a = 0; a < 2; a++) {
             float lo = 1e9f, hi = -1e9f;
             for (int i = 0; i < p.nv; i++) lo = std::min(lo, p.v[i][a]), hi = std::max(hi, p.v[i][a]);

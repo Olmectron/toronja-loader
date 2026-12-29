@@ -21,8 +21,8 @@
 
 // the build's compiled shaders (build_ds.py: uam, from shaders/*.glsl)
 extern "C" {
-extern const u8 ds_screen_vsh[], ds_screen_fsh[], ds_poly_vsh[], ds_poly_fsh[], ds_overlay_fsh[], ds_small_fsh[];
-extern const u32 ds_screen_vsh_size, ds_screen_fsh_size, ds_poly_vsh_size, ds_poly_fsh_size, ds_overlay_fsh_size, ds_small_fsh_size;
+extern const u8 ds_screen_vsh[], ds_screen_fsh[], ds_poly_vsh[], ds_poly_fsh[], ds_overlay_fsh[], ds_small_fsh[], ds_mix_a_fsh[], ds_mix_b_fsh[], ds_quick_fsh[];
+extern const u32 ds_screen_vsh_size, ds_screen_fsh_size, ds_poly_vsh_size, ds_poly_fsh_size, ds_overlay_fsh_size, ds_small_fsh_size, ds_mix_a_fsh_size, ds_mix_b_fsh_size, ds_quick_fsh_size;
 extern const struct DsFilter {
     unsigned long long hash;  // of its whole text (text_hash)
     const u8 *data;
@@ -57,12 +57,13 @@ constexpr u32 k_cmd_flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUnc
 constexpr u32 k_cmd_flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
 #endif
 // descriptors: 0 and 1 the screens, 2 the larger 3D, 3 and 4 the screens' mixes (aux), 5 the overlay, 6 the layout's picture, 7 and
-// 8 the screens put together for a filter (whole), 9 to 12 those at the DS's size (small: this picture's and the last's); as many again, a
-// second DS's (5 and 6 unused); then the kept textures;
+// 8 the screens put together for a filter (whole), 9 to 12 those at the DS's size (small: this picture's and the last's), 13 to 16 how the 3D
+// takes part in the screens' pixels, two pictures each (mix: shaders/mix_a_fsh.glsl); as many again, a second DS's (5 and 6 unused); then the
+// kept textures;
 // samplers: 0 nearest, 1 linear, 2-10 the DS's wraps
 constexpr u32 k_overlay = 5;
-constexpr u32 k_back = 6, k_whole = 7, k_small = 9;
-constexpr u32 k_each = 13;
+constexpr u32 k_back = 6, k_whole = 7, k_small = 9, k_mix = 13;
+constexpr u32 k_each = 17;
 constexpr u32 k_tex0 = k_each * k_players;
 constexpr u32 k_images = k_tex0 + k_cache, k_samplers = 11;
 
@@ -91,7 +92,7 @@ struct CachedTex {
 // a DS's pictures: the first's while the presenter is open, the second's while there is one
 struct Player {
     DkMemBlock upload_mem{}, pvtx_mem{}, ubo_mem{};
-    Image screen[2], aux[2], hi, hi_depth, whole[2], small[2][2];
+    Image screen[2], aux[2], hi, hi_depth, whole[2], small[2][2], mix[2][2];
     ds::Around hi_around;       // how far past the screen hi goes
     u32 scale = 0;              // and how much larger than the DS's it is
     u32 hi_serial = 0;          // the 3D in it (Frame3D's; 0: none). Many games make one every two frames: it isn't drawn twice
@@ -120,7 +121,7 @@ struct State {
     u32 pace_n = 0;
     int output = 0;                             // the option: the television's lines (0: as many as it has)
     Image swap[3], ov, back;
-    DkShader vsh, fsh, pvsh, pfsh, ofsh, ssh;
+    DkShader vsh, fsh, pvsh, pfsh, ofsh, ssh, mfsh[2], qfsh;
     struct Compiled {
         DkShader sh;
         int state = 0;  // 1 there, -1 it couldn't be made
@@ -132,6 +133,7 @@ struct State {
     u32 back_version = 0;                       // the layout's picture last copied
     u32 want_scale = k_scale;                   // the 3D picture's, as asked for (taken at the next frame)
     u32 ov_version = 0;                         // the overlay's pixels last copied
+    int ov_box[4] = {0, 0, (int)k_w, (int)k_h};  // and the part of them with anything in it (at first, all: the picture has never been written)
     bool reported[k_slots] = {};                // the slot's GPU times were asked for
     u64 cost_filter = 0, cost_all = 0;          // (measured())
     u32 cost_n = 0;
@@ -223,7 +225,7 @@ namespace {
 #endif
 void forget_player(Player &p) {
     for (Image *im : {&p.screen[0], &p.screen[1], &p.aux[0], &p.aux[1], &p.hi, &p.hi_depth, &p.whole[0], &p.whole[1], &p.small[0][0], &p.small[0][1],
-                      &p.small[1][0], &p.small[1][1]})
+                      &p.small[1][0], &p.small[1][1], &p.mix[0][0], &p.mix[0][1], &p.mix[1][0], &p.mix[1][1]})
         if (im->mem) dkMemBlockDestroy(im->mem);
     for (DkMemBlock m : {p.upload_mem, p.pvtx_mem, p.ubo_mem})
         if (m) dkMemBlockDestroy(m);
@@ -279,6 +281,10 @@ bool make_player(int which) {
     for (int s = 0; s < 2 && ok; s++) {
         ok = make_image(p.screen[s], k_most_w, k_most_h, DkImageFlags_Usage2DEngine) && make_image(p.aux[s], k_most_w, k_most_h, DkImageFlags_Usage2DEngine);
         if (ok) describe(p.base + s, p.screen[s]), describe(p.base + 3 + s, p.aux[s]);
+        for (int k = 0; k < 2 && ok; k++) {
+            ok = make_image(p.mix[s][k], k_most_w, k_most_h, DkImageFlags_UsageRender);
+            if (ok) describe(p.base + k_mix + s * 2 + k, p.mix[s][k]);
+        }
     }
     return ok && size_3d(p, g->want_scale, {});
 }
@@ -380,7 +386,10 @@ bool open(NWindow *win, int output_lines) {
          load_shader(g->pvsh, ds_poly_vsh, ds_poly_vsh_size, DkStage_Vertex) &&
          load_shader(g->pfsh, ds_poly_fsh, ds_poly_fsh_size, DkStage_Fragment) &&
          load_shader(g->ofsh, ds_overlay_fsh, ds_overlay_fsh_size, DkStage_Fragment) &&
-         load_shader(g->ssh, ds_small_fsh, ds_small_fsh_size, DkStage_Fragment);
+         load_shader(g->ssh, ds_small_fsh, ds_small_fsh_size, DkStage_Fragment) &&
+         load_shader(g->mfsh[0], ds_mix_a_fsh, ds_mix_a_fsh_size, DkStage_Fragment) &&
+         load_shader(g->mfsh[1], ds_mix_b_fsh, ds_mix_b_fsh_size, DkStage_Fragment) &&
+         load_shader(g->qfsh, ds_quick_fsh, ds_quick_fsh_size, DkStage_Fragment);
     if (ok) memset(dkMemBlockGetCpuAddr(g->desc_mem), 0, dkMemBlockGetSize(g->desc_mem));
     ok = ok && make_player(0) && make_image(g->ov, k_w, k_h, DkImageFlags_Usage2DEngine);
     if (ok) {
@@ -667,11 +676,11 @@ bool sized(Image &im, u32 at, u32 w, u32 h) {
     if (!make_image(im, w, h, DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine)) return false;
     return describe(at, im), true;
 }
-void copy_in(DkCmdBuf cmd, DkGpuAddr from, Image &to, u32 w, u32 h) {
+void copy_in(DkCmdBuf cmd, DkGpuAddr from, Image &to, u32 w, u32 h, u32 y = 0) {  // (into its rows from y on)
     DkImageView v;
     dkImageViewDefaults(&v, &to.img);
     const DkCopyBuf src{from, 0, 0};
-    const DkImageRect r{0, 0, 0, w, h, 1};
+    const DkImageRect r{0, y, 0, w, h, 1};
     dkCmdBufCopyBufferToImage(cmd, &src, &v, &r, 0);
 }
 void draw_to(DkCmdBuf cmd, const Image &im) {
@@ -817,9 +826,16 @@ bool frame(const Screens *players, int n, const Quad *quads, int count, const u3
     if (new_back && g->back.mem && g->back_mem) copy_in(cmd, dkMemBlockGetGpuAddr(g->back_mem), g->back, k_w, k_h);
     // the overlay's pixels, when they changed
     if (overlay && overlay_version != g->ov_version) {
-        u8 *op = (u8 *)dkMemBlockGetCpuAddr(g->ov_mem) + (size_t)si * k_w * k_h * 4;
-        memcpy(op, overlay, k_w * k_h * 4);
-        copy_in(cmd, dkMemBlockGetGpuAddr(g->ov_mem) + (u64)si * k_w * k_h * 4, g->ov, k_w, k_h);
+        // (the rows with something in them, now or in the last one)
+        const int was0 = g->ov_box[1], was1 = g->ov_box[3];
+        const bool some = drawn_part(overlay, k_w, k_h, g->ov_box);
+        const int y0 = some ? std::min(was0, g->ov_box[1]) : was0, y1 = some ? std::max(was1, g->ov_box[3]) : was1;
+        if (!some) g->ov_box[0] = g->ov_box[1] = g->ov_box[2] = g->ov_box[3] = 0;
+        if (y0 < y1) {
+            u8 *op = (u8 *)dkMemBlockGetCpuAddr(g->ov_mem) + (size_t)si * k_w * k_h * 4;
+            memcpy(op, overlay + (size_t)y0 * k_w, (size_t)(y1 - y0) * k_w * 4);
+            copy_in(cmd, dkMemBlockGetGpuAddr(g->ov_mem) + (u64)si * k_w * k_h * 4, g->ov, k_w, y1 - y0, y0);
+        }
         g->ov_version = overlay_version;
     }
     dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors | (g->new_code ? DkInvalidateFlags_Shader : 0));
@@ -843,6 +859,7 @@ bool frame(const Screens *players, int n, const Quad *quads, int count, const u3
     for (int i = 0; i < count; i++) {
         const int p = whose(quads[i]), s = quads[i].screen & 1;
         quad_corners(quads[i], players[p].around[s], g->of[p].hi_around, hi[p], large[p][s], plain, (float)g->win_h, g->frames, &vt[i * 4]);
+        if (!filter) in_texture(&vt[i * 4], (float)k_most_w, (float)k_most_h);
     }
     for (int k = 0; k < 4; k++) vt[count * 4 + k] = {{(k & 1) * 2 - 1.0f, 1.0f - (k >> 1) * 2, (float)(k & 1), (float)(k >> 1)}, {}, {1}, {}};
     for (int k = 0; k < 2 * n; k++) whole_corners(players[k >> 1].around[k & 1], g->of[k >> 1].hi_around, hi[k >> 1] && with_3d[k >> 1][k & 1], true, &vt[(count + 1 + k) * 4]);
@@ -911,6 +928,23 @@ bool frame(const Screens *players, int n, const Quad *quads, int count, const u3
         }
         dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Image);
     }
+    if (!filter) {  // how the 3D takes part in the screens' pixels, for quick_fsh.glsl
+        blending(cmd, false);
+        bool any = false;
+        for (int k = 0; k < 2 * n; k++) {
+            const Player &pl = g->of[k >> 1];
+            const int s = k & 1;
+            if (!used[k >> 1][s] || !hi[k >> 1]) continue;
+            const float w = (float)players[k >> 1].around[s].w(), h = (float)players[k >> 1].around[s].h();
+            const DkViewport part{0.0f, 0.0f, w, h, 0.0f, 1.0f};
+            for (int m = 0; m < 2; m++) {
+                draw_to(cmd, pl.mix[s][m]), dkCmdBufSetViewports(cmd, 0, &part, 1);
+                shader(g->mfsh[m]), use(0, pl.base + s, 0), use(2, pl.base + 3 + s, 0), strip(count + 1 + k);
+            }
+            any = true;
+        }
+        if (any) dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Image);
+    }
     dkCmdBufReportCounter(cmd, DkCounter_Timestamp, rep_gpu + 48);
     u64 cpu_ns = armTicksToNs(armGetSystemTick() - c0);
 
@@ -931,16 +965,23 @@ bool frame(const Screens *players, int n, const Quad *quads, int count, const u3
     const auto whole_picture = [&](u32 image_at, u32 sampler) { shader(g->ofsh), use(0, image_at, sampler), strip(count); };
     const bool back = screens.picture && g->back.mem;
     if (back && !screens.picture_front) whole_picture(k_back, 0);
-    shader(filter ? *filter : g->fsh);
+    shader(filter ? *filter : g->qfsh);
     for (int i = 0; i < count; i++) {
         const u32 s = quads[i].screen & 1, base = g->of[whose(quads[i])].base, small = base + k_small + s * 2;
         if (filter) use(0, base + k_whole + s, 1), use(1, small + g->flip, 1), use(2, small + (g->flip ^ 1), 1);
-        else use(0, base + s, 0), use(1, base + 2, 1), use(2, base + 3 + s, 0);  // (the larger 3D: linear, it's shown smaller)
+        else use(0, base + s, 1), use(1, base + 2, 1), use(2, base + k_mix + s * 2, 1), use(3, base + k_mix + s * 2 + 1, 1);
         strip(i);
     }
     dkCmdBufReportCounter(cmd, DkCounter_Timestamp, rep_gpu + 64);
     if (back && screens.picture_front) whole_picture(k_back, 0);
-    if (overlay) whole_picture(k_overlay, 0);
+    if (overlay && g->ov_box[0] < g->ov_box[2]) {
+        // only where there is something: all of the picture blended with nothing, for a line of text, took a Switch 1 4 ms at 1080 lines (GPU at 307 MHz)
+        const int up = (int)g->win_h, x0 = std::max(g->ov_box[0] * up / (int)k_h - 2, 0), y0 = std::max(g->ov_box[1] * up / (int)k_h - 2, 0);
+        const int x1 = std::min(g->ov_box[2] * up / (int)k_h + 3, (int)g->win_w), y1 = std::min(g->ov_box[3] * up / (int)k_h + 3, up);
+        const DkScissor part{(u32)x0, (u32)y0, (u32)(x1 - x0), (u32)(y1 - y0)};
+        dkCmdBufSetScissors(cmd, 0, &part, 1);
+        whole_picture(k_overlay, 0);
+    }
     dkCmdBufReportCounter(cmd, DkCounter_Timestamp, rep_gpu + 16);
     g->reported[si] = true;
     if (shared[0] || shared[1]) dkCmdBufSignalFence(cmd, &g->share_fence, true);  // (the GPU's cache written out: the CPU reads it)

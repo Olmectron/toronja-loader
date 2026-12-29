@@ -55,15 +55,16 @@ using layouts::Item;
 using layouts::Layout;
 using layouts::Rect;
 
-// How much more of each screen a layout has room for (Options::aspect): to both sides of a place alike, up to the picture's edges and the
+// How much more of each screen a layout has room for (Options::aspect), those that ask for it: to both sides of a place alike, up to the picture's edges and the
 // screens it left free, in the DS's own pixels. A screen shown twice has the least of the two. One laid over another isn't in its way.
-void room_for_more(const Layout &l, ds::Around out[2]) {
+void room_for_more(const Layout &l, const bool more[2], ds::Around out[2]) {
     int most[2][2] = {{ds::k_around_x, ds::k_around_y}, {ds::k_around_x, ds::k_around_y}};
     bool there[2] = {};
     auto overlap = [](const Rect &p, const Rect &q) { return p.x < q.x + q.w && q.x < p.x + p.w && p.y < q.y + q.h && q.y < p.y + p.h; };
     for (size_t i = 0; i < l.items.size(); i++) {
         const Item &it = l.items[i];
         const Rect &r = it.r;
+        if (!more[it.screen]) continue;
         int x = std::min(r.x, 1280 - r.x - r.w), y = std::min(r.y, 720 - r.y - r.h);
         if (it.opacity < 100 || !l.picture.empty()) x = y = 0;  // (one that shows another through, or with a picture around it: as it was placed)
         for (int pass = 0; pass < 2; pass++)  // (to the sides first, then up and down with what that left)
@@ -697,7 +698,9 @@ int main(int argc, char **argv) {
     if (layouts::at(li).items.empty()) li = 0;
     opts.layout = li;
     Presenter *pres = nullptr;
-    auto use_aspect = [&] { layouts::shape() = opts.aspect == aspect::DS_STRETCHED ? aspect::STRETCHED : aspect::ORIGINAL; };
+    auto use_aspect = [&] {
+        for (int s = 0; s < 2; s++) layouts::shape(s) = opts.aspect[s] == aspect::DS_STRETCHED ? aspect::STRETCHED : aspect::ORIGINAL;
+    };
     use_aspect();
     static Second &second = *new Second();
     Hand hand[k_seats];
@@ -706,10 +709,11 @@ int main(int argc, char **argv) {
     auto show_layout = [&] {
         const Layout &l = layout();
         ds::Around ar[2];
-        if (second.d) {}  // (no room for more of the screens in half a picture)
-        else if (opts.aspect == aspect::DS_WIDER_3D || opts.aspect == aspect::DS_WIDER) room_for_more(l, ar);
+        bool more[2];
+        for (int s = 0; s < 2; s++) more[s] = !second.d && (opts.aspect[s] == aspect::DS_WIDER_3D || opts.aspect[s] == aspect::DS_WIDER);
+        if (more[0] || more[1]) room_for_more(l, more, ar);  // (two players: no room for more of the screens in half a picture)
         for (int s = 0; s < 2; s++) d.around[s] = pres && pres->dk ? ar[s] : ds::Around{};
-        d.remember = opts.aspect == aspect::DS_WIDER && !second.d;
+        for (int s = 0; s < 2; s++) d.remember[s] = opts.aspect[s] == aspect::DS_WIDER && !second.d;
         if (second.d)  // (each pointer in the middle of its player's bottom screen)
             for (const Item &it : l.items)
                 if (it.screen & 1) hand[it.screen >> 1].x = it.r.x + it.r.w / 2.0f, hand[it.screen >> 1].y = it.r.y + it.r.h / 2.0f;

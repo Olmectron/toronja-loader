@@ -4412,7 +4412,7 @@ bool gl_draw(const Gx2Draw &d) {
     }
     // (more of the scene at the sides, pica.h's widen_of: a form of each program that has it, so that nobody else's shaders change)
     static constexpr u64 k_wide_form = 0x776964657231363aull;
-    wide_form = widen_on.load(std::memory_order_relaxed);  // (read once: the menu changes it from another thread)
+    wide_form = widen_on.load(std::memory_order_relaxed) || (ds0.across & 1);  // (read once: the menu changes it from another thread)
     const u64 own = vk.own ^ (wide_form ? k_wide_form : 0);
     vk.key = own;
     VpShader *vpp = const_cast<VpShader *>(&vp_shader(d, vk.key));
@@ -4745,7 +4745,7 @@ bool gl_draw(const Gx2Draw &d) {
     // same as the last draw's)
     const bool left = shader_left_reads(d.prog, d.entry) != 0;
     if (left) memcpy(vu->left, shader_left, sizeof vu->left);
-    vu->draw[0] = ds.depth_scale, vu->draw[1] = ds.depth_offset, vu->draw[2] = 0, vu->draw[3] = widen_of(ds.vp_hw, ds.vp_hh, d.count);
+    vu->draw[0] = ds.depth_scale, vu->draw[1] = ds.depth_offset, vu->draw[2] = 0, vu->draw[3] = widen_of(ds, d.count);
     for (u32 n = 0; n < 4; n++)
         for (u32 k = 0; k < 4; k++) vu->ints[n][k] = (s32)g.vs.i[n][k];
     u32 bools = 0;
@@ -5546,6 +5546,7 @@ struct Display {
     GLuint tex = 0;                  // out_w x out_h, GL row 0 = the last line in the transfer's input order
     u64 hash = 0;                    // of guest memory there when it was made: a CPU write changes it
     bool in_memory = false;          // also written to guest memory (someone read it)
+    float wider = 1;                 // (the bottom screen) how much more than its 4:3 the picture has (vertex.cpp's bottom_state)
 };
 std::vector<Display> displays;
 GLuint disp_fbo, src_fbo;
@@ -6156,6 +6157,13 @@ bool gl_fps60_blend(u32 top_vaddr, float t, int slot) {
     return made;
 }
 
+// (the GPU thread, before gl_present) how much more than its 4:3 the bottom screen's picture has, which shows at vaddr
+float gl_bottom_wider(u32 vaddr) {
+    u32 l0, p0;
+    const Display *d = active && gl_ready ? display_at(vaddr, &l0, &p0) : nullptr;
+    return d ? d->wider : 1;
+}
+
 void materialize_displays(u32 paddr, u32 size) {
     for (auto &d : displays)
         if (!d.in_memory && overlaps(d.out_addr, d.out_size, paddr, size)) materialize(d);
@@ -6297,6 +6305,7 @@ bool metal_defer_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims
     d->out_addr = out_paddr, d->out_size = out_size, d->vaddr = mem::paddr_to_vaddr(out_paddr);
     d->out_w = out_w, d->out_h = out_h, d->out_fmt = out_fmt, d->flip = flip;
     d->in_memory = false;
+    d->wider = std::max(out_w, out_h) <= 340 ? bottom_done() : 1;
     d->hash = pptr(out_paddr) ? hash_bytes(pptr(out_paddr), out_size) : 0;
     src->fresh = true;
     // (enlarged by the copy itself, where the rows it takes start at a pixel of the smaller picture)
@@ -6987,9 +6996,18 @@ void gl_present(const kernel::FramebufferInfo *fb, const int (*rects)[7], int nr
         glViewport(0, 0, 400, 480);
         glClear(GL_COLOR_BUFFER_BIT);
         const bool have[2] = {fb[0].valid && fb[0].addr_left, fb[1].valid && fb[1].addr_left};
+        // (the bottom one as the 3DS has it: what more there is at its sides is left out)
+        const int bw = have[1] ? (int)(320 * gl_bottom_wider(fb[1].addr_left) + 0.5f) : 320;
+        const auto bottom_at = [&](int x) {
+            glEnable(GL_SCISSOR_TEST), glScissor(x, 0, 320, 240);
+            glViewport(x - (bw - 320) / 2, 0, bw, 240), draw_screen(1);
+            glDisable(GL_SCISSOR_TEST);
+        };
         if (shared == 2) {  // the top screen above (GL's y goes up), the bottom one centred under it
             if (have[0]) glViewport(0, 240, 400, 240), draw_screen(0);
-            if (have[1]) glViewport(40, 0, 320, 240), draw_screen(1);
+            if (have[1]) bottom_at(40);
+        } else if (shared == 1) {
+            if (have[1]) bottom_at(0);
         } else if (have[shared]) {
             glViewport(0, 0, cw, ch);
             draw_screen(shared);

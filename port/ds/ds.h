@@ -141,8 +141,9 @@ struct Sent2D {
 };
 struct Frame2D {
     Around around[2];     // (the top screen, the bottom one)
-    bool remember = false;  // (what is past the edges of a flat game's screens: what it showed there before, beyond2d.h)
+    bool remember[2] = {};  // (what is past the edges of a flat game's screens, the top one and the bottom one: what it showed there before, beyond2d.h)
     bool deep3d = false;  // (the 3D picture is a scene seen in perspective, drawn past the screen's edges too)
+    bool beside3d = false;  // (it's flat, and drawn past them too: Frame3D::beside)
     u8 io[192][2][0x70];  // engine A's registers 0x000-0x06f, engine B's 0x1000-0x106f
     u16 powcnt[192];
     u8 palette[0x800], oam[0x800];
@@ -185,6 +186,7 @@ struct Frame3D {
     bool textured;            // tex and pal hold the texture memory
     Around around;            // how far past the screen its scene goes
     bool deep;                // something in it is seen in perspective: a scene, not a flat picture
+    bool beside;              // a flat one with a place of squares, and what is known of it past the screen's edges (beyond3d.h)
     Poly3D polys[k_polys];
     u8 tex[512 * 1024];       // the four texture slots, one after the other
     u8 pal[128 * 1024];       // the eight palette slots
@@ -283,7 +285,7 @@ struct Ds {
     u8 io7[0x600];           // the ARM7's sound registers and others kept plainly
     u32 frame = 0;
     u32 fb[2][256 * 192];    // the two screens, 0 top 1 bottom, as 0xAABBGGRR
-    bool remember = false;   // (Frame2D's)
+    bool remember[2] = {};   // (Frame2D's)
     Around around[2];        // more of them wanted (with a thread that draws the frame: gpu2d_render's caller)
     bool fb_ready = false;
     bool closed = false;  // a DSi's game that went back to the console's menu: whoever runs it shows its own
@@ -514,6 +516,7 @@ void gpu3d_fifo_run(const u32 *p, u32 n);   // that many, one after another in m
 const u32 *gpu3d_line(Ds &d, int line);   // the 3D picture's line, 0xAABBGGRR with the alpha as 0-31 in the top byte; null: none
 void gpu3d_run_fifo(Ds &d);
 bool gpu3d_deep();                          // the last picture is a scene in perspective, drawn past the screen's edges
+bool gpu3d_beside();                        // or a flat one with more past them (Frame3D::beside)
 u32 gpu3d_serial();                         // the last picture's serial (0: none)
 // the last picture: the lines (192) where it may be see-through (1, else 0), and where on each it may be at all (x from, to;
 // none: from > to)

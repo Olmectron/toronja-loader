@@ -59,10 +59,12 @@ struct Layer {
     u16 gen[1024] = {};
     bool moving[1024] = {};                  // a tile whose picture changes
     int x = 0, y = 0, sx = 0, sy = 0;        // the camera in the map; the scroll it was from
+    int past_x = 0, past_y = 0;              // tiles the map is ahead of the console's, whose game scrolls by a tile or two and then writes it
+    bool rewrites = false;                   // all again, moved
     bool has = false;
     u32 began = 0, moved_at = 0;
     float drift = 0;
-    void restart() { maps.clear(), undo.clear(), has = false, drift = 0; }
+    void restart() { maps.clear(), undo.clear(), has = rewrites = false, past_x = past_y = 0, drift = 0; }
 };
 
 static inline u32 mix32(u64 h) { return h *= 0x9e3779b97f4a7c15ull, (u32)(h >> 32) ^ (u32)h; }
@@ -162,26 +164,34 @@ struct Beyond {
         auto wrapped = [](int d, int size) { return ((d + size / 2) & (size - 1)) - size / 2; };
         int dx = 0, dy = 0;
         if (l.has) dx = wrapped(b.sx - l.sx, b.mw * 8), dy = wrapped(b.sy - l.sy, b.mh * 8);
-        else l.x = b.sx, l.y = b.sy;
+        else l.x = b.sx, l.y = b.sy, l.past_x = l.past_y = 0;
         l.sx = b.sx, l.sy = b.sy;
         if (dx || dy) l.moved_at = frames;
-        const int x = l.x + dx, y = l.y + dy, tx = down8(x), ty = down8(y);
+        int x = l.x + dx, y = l.y + dy, tx = down8(x), ty = down8(y);
         static thread_local std::vector<Tile> seen;
         static thread_local std::vector<s16> px, py;
         seen.clear(), px.clear(), py.clear();
         u32 first = 0;
         int others = 0;
-        for (int j = 0; j <= k_h / 8; j++) {
+        // (the columns wholly on the screen, then those an edge cuts: what a game writes over a column that is going out, for the one coming in
+        // on the other side, isn't what was there)
+        for (int j = 0, cut = 0; cut < 2; ++j > k_h / 8 ? j = 0, cut++ : 0) {
             const int top = (ty + j) * 8 - y;
             if (top >= k_h) continue;
             bool good = true;
             for (int k = std::max(0, top); k < std::min(k_h, top + 8); k++) good &= b.good[k];
             if (!good) continue;
             for (int i = 0; i <= k_w / 8; i++) {
-                if ((tx + i) * 8 - x >= k_w) continue;
+                const int left = (tx + i) * 8 - x;
+                if (left >= k_w || (left < 0 || left > k_w - 8) != cut) continue;
                 Tile t;
-                t.entry = entry(e, b, (tx + i) & (b.mw - 1), (ty + j) & (b.mh - 1));
+                t.entry = entry(e, b, (tx + i - l.past_x) & (b.mw - 1), (ty + j - l.past_y) & (b.mh - 1));
                 const u32 num = t.entry & 1023, sum = raw(e, b, t.entry);
+                if (cut && !l.moving[num] && !l.maps.empty())
+                    if (const Tile *was = find(*l.maps[0], tx + i, ty + j); was && was->look && (was->entry != t.entry || l.last[num] != sum)) {
+                        if (l.last[num] != sum) l.gen[num]++, l.last[num] = sum;
+                        continue;
+                    }
                 if (l.last[num] != sum) {  // its picture changed: it moves where it was, or it is another in its place
                     const Tile *was = l.maps.empty() ? nullptr : find(*l.maps[0], tx + i, ty + j);
                     if (was && was->entry == t.entry && l.last[num]) l.moving[num] = true;
@@ -200,9 +210,23 @@ struct Beyond {
         const int all = (int)seen.size();
         if (l.maps.empty()) l.maps.push_back(std::make_unique<Map>()), l.began = frames;
         Map *cur = l.maps[0].get();
-        int other = 0;
-        for (size_t i = 0; i < seen.size(); i++)
-            if (const Tile *t = find(*cur, tx + px[i], ty + py[i])) other += t->look != seen[i].look && !(t->entry == seen[i].entry && t->gen == seen[i].gen);
+        const auto not_there = [&](int kx, int ky, size_t step) {
+            int n = 0;
+            for (size_t i = 0; i < seen.size(); i += step)
+                if (const Tile *t = find(*cur, tx + kx + px[i], ty + ky + py[i])) n += t->look != seen[i].look && !(t->entry == seen[i].entry && t->gen == seen[i].gen);
+            return n;
+        };
+        int other = not_there(0, 0, 1);
+        if (other >= 2 && l.has && (std::abs(dx) >= 5 || std::abs(dy) >= 5)) {  // (or is it the map that moved, and the scroll that went back?)
+            int best = other, bx = 0, by = 0;
+            for (int ky = -4; ky <= 4; ky++)
+                for (int kx = -4; kx <= 4; kx++) {
+                    if ((!kx && !ky) || (kx && std::abs(dx + kx * 8) > std::min(12, std::abs(dx))) || (ky && std::abs(dy + ky * 8) > std::min(12, std::abs(dy)))) continue;
+                    if (not_there(kx, ky, 5) * 5 > best + 10) continue;
+                    if (const int n = not_there(kx, ky, 1); n < best) best = n, bx = kx, by = ky;
+                }
+            if (best * 4 <= other) x += bx * 8, y += by * 8, tx += bx, ty += by, l.past_x += bx, l.past_y += by, l.rewrites = true, other = best;
+        }
         l.drift = l.drift * 0.93f + other;
         const bool jump = l.has && (std::abs(dx) > 40 || std::abs(dy) > 40);
         const bool change = cur->known && (other * 100 > all * 40 || l.drift > all * 0.6f || (jump && other * 100 > all * 12));
@@ -213,7 +237,7 @@ struct Beyond {
             int fx = 0, fy = 0;
             size_t found = l.maps.size();
             for (size_t i = change ? 0 : 1; i < l.maps.size() && found == l.maps.size(); i++)
-                if (match(*l.maps[i], seen, px, py, &fx, &fy) && !((fx - tx) & (b.mw - 1)) && !((fy - ty) & (b.mh - 1))) found = i;
+                if (match(*l.maps[i], seen, px, py, &fx, &fy) && (l.rewrites || (!((fx - tx) & (b.mw - 1)) && !((fy - ty) & (b.mh - 1))))) found = i;
             if (change)  // (what of the new place went into the old one's map)
                 for (size_t i = l.undo.size(); i--;)
                     if (frames - l.undo[i].frame < 45) at(*cur, l.undo[i].x, l.undo[i].y) = l.undo[i].was;
@@ -222,7 +246,7 @@ struct Beyond {
                     if (!change) chunks -= (int)cur->chunks.size(), l.maps.erase(l.maps.begin()), found--;  // (the one just begun is that one)
                     std::rotate(l.maps.begin(), l.maps.begin() + (long)found, l.maps.begin() + (long)found + 1);
                 }
-                nx = fx, ny = fy, l.x += (fx - tx) * 8, l.y += (fy - ty) * 8;
+                nx = fx, ny = fy, l.x += (fx - tx) * 8, l.y += (fy - ty) * 8, l.past_x += fx - tx, l.past_y += fy - ty;
                 l.drift = 0, l.undo.clear();
             } else if (change) {
                 l.maps.insert(l.maps.begin(), std::make_unique<Map>());
@@ -315,7 +339,7 @@ struct Beyond {
                 if (l.moving[num] && l.gen[num] == t->gen) pixels(e, b, te, now), px = now;
             } else if (const bool goes = (in_y || goes_y) && (in_x || goes_x) && (goes_x || goes_y); goes || repeat) {
                 how = goes ? 1 : 2;
-                te = entry(e, b, tx & (b.mw - 1), ty & (b.mh - 1));
+                te = entry(e, b, (tx - l.past_x) & (b.mw - 1), (ty - l.past_y) & (b.mh - 1));
                 pixels(e, b, te, now), px = now;
             }
             if (!t && m.streamed && !apart)

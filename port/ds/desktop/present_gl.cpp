@@ -37,8 +37,8 @@ struct Player {  // a DS's pictures (the second's from the first time there are 
     GLuint screen[2] = {}, aux[2] = {}, hi = 0, hi_depth = 0, hi_fbo = 0;
     ds::Around hi_around;  // (how far past the screen hi goes)
     u32 scale = 0;
-    GLuint whole[2] = {}, small[2][2] = {};
-    int whole_w[2] = {}, whole_h[2] = {}, small_w[2] = {}, small_h[2] = {};
+    GLuint whole[2] = {}, small[2][2] = {}, mix[2][2] = {};
+    int whole_w[2] = {}, whole_h[2] = {}, small_w[2] = {}, small_h[2] = {}, mix_w[2][2] = {}, mix_h[2][2] = {};
     u32 last_3d[2] = {};  // the picture after the last one with the 3D on each screen (0: none yet)
 };
 struct State {
@@ -48,7 +48,7 @@ struct State {
     bool here = false;  // the context is the presenter's thread's
     Player of[k_players];
     GLuint ov, vao[2], quads, polys, engine, nearest, linear, wraps[9];
-    GLuint screens_prog, poly_prog, overlay_prog, small_prog;
+    GLuint screens_prog, poly_prog, overlay_prog, small_prog, mix_prog[2], quick_prog;
     // a filter: the screens put together first (whole), and at the DS's size (small: this picture's and the one's before)
     std::vector<GLuint> filter_progs;  // (by its place in the list: 0 not tried, ~0 refused)
     int filter = 0;
@@ -202,7 +202,8 @@ bool make_all() {
     pv.replace(pv.find(was), was.size(), "gl_Position = vec4(aPos.x, -aPos.y, aPos.z * 2.0 - aPos.w, aPos.w);");
     g->screens_prog = program(ds_screen_vsh, ds_screen_fsh), g->poly_prog = program(pv, ds_poly_fsh), g->overlay_prog = program(ds_screen_vsh, ds_overlay_fsh);
     g->small_prog = program(ds_screen_vsh, ds_small_fsh);
-    if (!g->screens_prog || !g->poly_prog || !g->overlay_prog || !g->small_prog) return false;
+    g->mix_prog[0] = program(ds_screen_vsh, ds_mix_a_fsh), g->mix_prog[1] = program(ds_screen_vsh, ds_mix_b_fsh), g->quick_prog = program(ds_screen_vsh, ds_quick_fsh);
+    if (!g->screens_prog || !g->poly_prog || !g->overlay_prog || !g->small_prog || !g->mix_prog[0] || !g->mix_prog[1] || !g->quick_prog) return false;
     g->ov = texture(k_w, k_h);
     g->nearest = sampler(GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE), g->linear = sampler(GL_LINEAR, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
     static const GLenum k_wrap[3] = {GL_CLAMP_TO_EDGE, GL_REPEAT, GL_MIRRORED_REPEAT};
@@ -342,6 +343,7 @@ bool frame(const Screens *players, int n, const Quad *quads, int count, const u3
     for (int i = 0; i < count; i++) {
         const int p = whose(quads[i]), s = quads[i].screen & 1;
         quad_corners(quads[i], players[p].around[s], g->of[p].hi_around, hi[p], large[p][s], plain, (float)g->h, g->frames, &vt[(size_t)i * 4]);
+        if (!filter) in_texture(&vt[(size_t)i * 4], (float)(k_sw + 2 * ds::k_around_x), (float)(k_sh + 2 * ds::k_around_y));
     }
     for (int k = 0; k < 4; k++) vt[(size_t)count * 4 + k] = {{(k & 1) * 2 - 1.0f, 1.0f - (k >> 1) * 2, (float)(k & 1), (float)(k >> 1)}, {}, {1}, {}};
     for (int k = 0; k < 2 * n; k++) whole_corners(players[k >> 1].around[k & 1], g->of[k >> 1].hi_around, hi[k >> 1] && with_3d[k >> 1][k & 1], false, &vt[(size_t)(count + 1 + k) * 4]);
@@ -369,6 +371,21 @@ bool frame(const Screens *players, int n, const Quad *quads, int count, const u3
             glDrawArrays(GL_TRIANGLE_STRIP, (count + 1 + k) * 4, 4);
         }
     }
+    if (!filter) {  // how the 3D takes part in the screens' pixels, for quick_fsh.glsl
+        glDisable(GL_BLEND);
+        glBindVertexArray(g->vao[0]);
+        for (int k = 0; k < 2 * n; k++) {
+            const int p = k >> 1, s = k & 1;
+            Player &pl = g->of[p];
+            for (int m = 0; m < 2 && used[p][s] && hi[p]; m++) {
+                draw_into(pl.mix[s][m], pl.mix_w[s][m], pl.mix_h[s][m], k_sw + 2 * ds::k_around_x, k_sh + 2 * ds::k_around_y);
+                glViewport(0, 0, players[p].around[s].w(), players[p].around[s].h());
+                glUseProgram(g->mix_prog[m]);
+                use(0, pl.screen[s], g->nearest), use(2, pl.aux[s], g->nearest);
+                glDrawArrays(GL_TRIANGLE_STRIP, (count + 1 + k) * 4, 4);
+            }
+        }
+    }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glViewport(0, 0, g->w, g->h);
     static const float black[4] = {0, 0, 0, 1};
@@ -381,12 +398,12 @@ bool frame(const Screens *players, int n, const Quad *quads, int count, const u3
         glDrawArrays(GL_TRIANGLE_STRIP, count * 4, 4);
     };
     if (screens.picture && !screens.picture_front) whole_picture(g->back, g->linear);
-    glUseProgram(filter ? filter : g->screens_prog);
+    glUseProgram(filter ? filter : g->quick_prog);
     for (int i = 0; i < count; i++) {
         const int s = quads[i].screen & 1;
         const Player &pl = g->of[whose(quads[i])];
         if (filter) use(0, pl.whole[s], g->linear), use(1, pl.small[s][g->flip], g->linear), use(2, pl.small[s][g->flip ^ 1], g->linear);
-        else use(0, pl.screen[s], g->nearest), use(1, pl.hi, g->linear), use(2, pl.aux[s], g->nearest);
+        else use(0, pl.screen[s], g->linear), use(1, pl.hi, g->linear), use(2, pl.mix[s][0], g->linear), use(3, pl.mix[s][1], g->linear);
         glDrawArrays(GL_TRIANGLE_STRIP, i * 4, 4);
     }
     if (screens.picture && screens.picture_front) whole_picture(g->back, g->linear);

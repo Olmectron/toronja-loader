@@ -1792,8 +1792,29 @@ extern "C" void rt_svc(CPU *c, u32 imm) { kernel::svc_dispatch(c, imm); }
 
 volatile u32 rt_preempt_flag;
 
-extern "C" void rt_preempt(CPU *) {
+// An exclusive store always succeeds in the translated code, which is right as long as nobody else runs between it and its load. A loop may well
+// have its backward branch there (a compiler's order for one that takes an interrupt out of GSP's queue: an interrupt that came just then was
+// written over, and its game waited for it for ever). A 3DS makes that store fail; here the thread keeps the CPU until it is done. pc: where
+// the branch goes, from where a store comes before a load
+static bool between_exclusives(u32 pc) {
+    if (pc & 3) return false;  // (Thumb has none)
+    for (int i = 0; i < 24; i++, pc += 4) {
+        const u32 w = r32(pc);
+        if ((w & 0x0f8000f0) == 0x01800090) return !(w & 0x00100000);  // LDREX, STREX and those of other sizes
+        if ((w & 0x0f000000) == 0x0b000000 || (w & 0x0f000000) == 0x0f000000 || (w & 0x0fffffd0) == 0x012fff10 || w == 0xf57ff01f) return false;  // BL, SVC, BX, CLREX
+        if ((w & 0xff000000) == 0xea000000) pc += 4 + (u32)((s32)(w << 8) >> 6);
+    }
+    return false;
+}
+
+extern "C" void rt_preempt(CPU *c) {
     using namespace kernel;
+    static u32 put_off;  // (a guard: no loop stays there)
+    if (put_off < 64 && between_exclusives(c->pc)) {
+        put_off++;
+        return;  // (the flag stays up: at the next branch, then)
+    }
+    put_off = 0;
     Lock lk(kmutex);
     parked_here(lk);
     rt_preempt_flag = 0;

@@ -18,8 +18,8 @@ struct Options {
     int res_handheld = 3, res_docked = 4;  // the 3D picture: times the DS's 256x192 (1 to 6)
     int output = 0;                         // the lines of the picture sent to a television; 0: its own (output_size.h)
     bool detailed_log = false;              // the log's lines every second, rather than every five
-    int aspect = 0;                         // the screens' proportions (port/switch/aspect.h): 4:3; more of the game than a DS shows where the layout has room, in 3D or in
-                                            // flat games too (beyond2d.h); stretched to 16:9
+    int aspect[2] = {};                     // the proportions of the top screen and of the bottom one (port/switch/aspect.h): 4:3; more of the game than a DS shows where the
+                                            // layout has room, in 3D or in flat games too (beyond2d.h); stretched to 16:9
     std::string filter = "-sharp";          // the picture's (port/filters), by its file's name
     int layout = 0;                         // its place in the table (layouts_switch.h), and in the file its name too, which counts more
     std::string layout_name;

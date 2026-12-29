@@ -34,7 +34,7 @@ class Editor {
 public:
     bool active = false;
     int at = 0;            // the layout being changed (the one to show)
-    int shape = 0;         // the aspect ratio of before, for when it closes
+    int shape[2] = {};     // the aspect ratios of before, for when it closes
     std::string note;      // what went wrong with the last thing asked, for whoever closes it
 
     // changes layout i of the table; one of the program's own, or a new one (fresh), is made a layout of the player's. False: there is no room
@@ -58,7 +58,7 @@ public:
         }
         before = t[(size_t)at];
         layouts::swapped() = false;
-        shape = layouts::shape().exchange(aspect::ORIGINAL);  // (each screen where it is kept)
+        for (int s = 0; s < 2; s++) shape[s] = layouts::shape(s).exchange(aspect::ORIGINAL);  // (each screen where it is kept)
         layouts::make_swapped();
         active = true, panel = asking = moved = false, sel = 0, row = 0, drag = 0;
         pictures = picture::list(dir);
@@ -338,7 +338,7 @@ private:
             put(l, before);
         }
         layouts::make_swapped();
-        layouts::shape() = shape, active = false;
+        layouts::shape(0) = shape[0], layouts::shape(1) = shape[1], active = false;
         return CLOSED | PICTURE | DRAW;
     }
     std::string label(int r) const {
@@ -456,7 +456,7 @@ private:
                 l.gone = true;
                 if (!layouts::save(before.from, dir)) return l.gone = false, note = "It couldn't be written to " THE_CARD ".", ev;
             }
-            l.gone = true, layouts::make_swapped(), layouts::shape() = shape, active = false, note = "Deleted: " + before.name;
+            l.gone = true, layouts::make_swapped(), layouts::shape(0) = shape[0], layouts::shape(1) = shape[1], active = false, note = "Deleted: " + before.name;
             return CLOSED | PICTURE | DRAW;
         }
         moved = true, layouts::make_swapped();

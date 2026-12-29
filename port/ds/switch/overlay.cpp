@@ -45,7 +45,9 @@ Options load_options(const std::string &path) {
         else if (k == "res_docked") o.res_docked = std::clamp(v, 1, 6);
         else if (k == "output") o.output = output::known(v) ? v : 0;
         else if (k == "detailed_log") o.detailed_log = v != 0;
-        else if (k == "aspect" || k == "more") o.aspect = std::clamp(v, 0, aspect::k_ds - 1);
+        // (one for both screens until 0.4.5: "aspect_bottom" is written after it)
+        else if (k == "aspect" || k == "more") o.aspect[0] = o.aspect[1] = std::clamp(v, 0, aspect::k_ds - 1);
+        else if (k == "aspect_bottom") o.aspect[1] = std::clamp(v, 0, aspect::k_ds - 1);
         else if (k == "layout") o.layout = std::max(v, 0);
         else if (k == "r3_layouts") o.r3_layouts = (unsigned)v ? (unsigned)v : ~0u;
         else if (k == "language") o.language = std::clamp(v, -1, 5);
@@ -90,7 +92,7 @@ void save_options(const std::string &path, const Options &o) {
             o.layout);
     fprintf(f, "r3_layouts = %d\nlanguage = %d\nlocal_play = %d\npointer = %d\npointer_speed = %d\n", (int)o.r3_layouts, o.language, o.local_play, o.pointer,
             o.pointer_speed);
-    fprintf(f, "aspect = %d\nfilter = %s\nlayout_name = %s\n", o.aspect, o.filter.c_str(), o.layout_name.c_str());
+    fprintf(f, "aspect = %d\naspect_bottom = %d\nfilter = %s\nlayout_name = %s\n", o.aspect[0], o.aspect[1], o.filter.c_str(), o.layout_name.c_str());
     fprintf(f, "# the layouts this game doesn't use, by name\nlayouts_left_out = %s\n", o.left_out.c_str());
     fprintf(f, "# with two players at this console\ntwo_layout = %d\ntwo_res_handheld = %d\ntwo_res_docked = %d\ntwo_pointer = %d\n", o.two_layout, o.two_res_handheld,
             o.two_res_docked, o.pointer2);
@@ -198,7 +200,7 @@ void read_slow(Readings &r) {
 namespace {
 enum Section { S_GENERAL, S_GRAPHICS, S_SCREENS, S_CONTROLS, S_MULTIPLAYER, S_ADVANCED, S_COUNT, B_RESUME = S_COUNT, B_CLOSE, B_END };
 const char *const k_sections[S_COUNT] = {"General", "Graphics", "Screens", "Controls", "Multiplayer", "Advanced options"};
-enum Item { I_FPS, I_RES, I_STATS, I_LANGUAGE, I_RESTORE, I_RES_HANDHELD, I_RES_DOCKED, I_OUTPUT, I_ASPECT, I_FILTER, I_LAYOUT, I_EDIT, I_NEW, I_POINTER, I_POINTER2, I_POINTER_SPEED, I_LID, I_SHARE, I_LOCAL_PLAY, I_HERE, I_PADS, I_LOG, I_LINES, I_R3_BASE = 100 };
+enum Item { I_FPS, I_RES, I_STATS, I_LANGUAGE, I_RESTORE, I_RES_HANDHELD, I_RES_DOCKED, I_OUTPUT, I_ASPECT, I_ASPECT_BOTTOM, I_FILTER, I_LAYOUT, I_EDIT, I_NEW, I_POINTER, I_POINTER2, I_POINTER_SPEED, I_LID, I_SHARE, I_LOCAL_PLAY, I_HERE, I_PADS, I_LOG, I_LINES, I_R3_BASE = 100 };
 constexpr int k_scales = 6;
 
 std::vector<int> items_of(int section, const World &w) {
@@ -208,8 +210,8 @@ std::vector<int> items_of(int section, const World &w) {
     case S_GENERAL: return {I_FPS, I_RES, I_STATS, I_LANGUAGE, I_RESTORE};
     case S_GRAPHICS:  // (a PC has one display, and its window's size)
         if (two) return k_desktop ? std::vector<int>{I_RES_DOCKED, I_FILTER} : std::vector<int>{I_RES_HANDHELD, I_RES_DOCKED, I_OUTPUT, I_FILTER};
-        if (k_desktop) return {I_RES_DOCKED, I_ASPECT, I_FILTER};
-        return {I_RES_HANDHELD, I_RES_DOCKED, I_OUTPUT, I_ASPECT, I_FILTER};
+        if (k_desktop) return {I_RES_DOCKED, I_ASPECT, I_ASPECT_BOTTOM, I_FILTER};
+        return {I_RES_HANDHELD, I_RES_DOCKED, I_OUTPUT, I_ASPECT, I_ASPECT_BOTTOM, I_FILTER};
     case S_SCREENS:
         if (two) return {I_LAYOUT};
         v = {I_LAYOUT, I_EDIT, I_NEW};
@@ -240,7 +242,8 @@ std::string label_of(int it, const World &w) {
     case I_RES_DOCKED: return k_desktop ? "Resolution" : "Resolution (docked)";
     case I_OUTPUT: return "Picture to the TV";
     case I_FILTER: return "Picture filter";
-    case I_ASPECT: return aspect::k_row;
+    case I_ASPECT: return aspect::k_row_top;
+    case I_ASPECT_BOTTOM: return aspect::k_row_bottom;
     case I_LAYOUT: return "Screen layout";
     case I_EDIT: return "Edit this layout";
     case I_NEW: return "Make a new layout";
@@ -279,7 +282,7 @@ std::string value_of(int it, const Menu &m, const Options &o, const World &w) {
     case I_RES_DOCKED: return res(w.seats > 1 ? o.two_res_docked : o.res_docked);
     case I_OUTPUT: return output::name(o.output);
     case I_FILTER: return filters::list()[(size_t)filters::named(o.filter)].name;
-    case I_ASPECT: return aspect::k_ds_names[o.aspect];
+    case I_ASPECT: case I_ASPECT_BOTTOM: return aspect::k_ds_names[o.aspect[it == I_ASPECT_BOTTOM]];
     case I_LAYOUT: return w.seats > 1 ? k_two_layouts[o.two_layout] : layouts::at(o.layout).name;
     case I_POINTER: return on(o.pointer);
     case I_POINTER2: return on(o.pointer2);
@@ -323,7 +326,7 @@ std::string about_of(int it, const Options &o, const World &w) {
     case I_OUTPUT: return "The lines of the picture sent to the television. Automatic: as many as it has.";
     case I_LAYOUT: return "Where the DS's two screens go on this one, and " NEXT_LAYOUT_KEY " goes to the next one. The rows below say which this game has.";
     case I_FILTER: return filters::about(filters::named(o.filter));
-    case I_ASPECT: return aspect::about_ds(o.aspect);
+    case I_ASPECT: case I_ASPECT_BOTTOM: return aspect::about_ds(o.aspect[it == I_ASPECT_BOTTOM], it == I_ASPECT_BOTTOM);
     case I_EDIT: return "The screens are moved, enlarged and turned over the running game, with a picture of your own around them if you like. One of the program's own is copied first.";
     case I_NEW: return "A layout of your own, beginning as this one. It is kept for every game, or only for this one.";
     case I_POINTER:
@@ -460,7 +463,12 @@ int menu_input(Menu &m, Options &o, World &w, u64 down, int tx, int ty) {
         }
         case I_OUTPUT: o.output = output::step(o.output, step), ch |= OUTPUT; break;
         case I_FILTER: o.filter = filters::list()[(size_t)filters::next(filters::named(o.filter), step)].file, ch |= FILTER; break;
-        case I_ASPECT: o.aspect = (o.aspect + aspect::k_ds + step) % aspect::k_ds, ch |= LAYOUT; break;
+        case I_ASPECT:
+        case I_ASPECT_BOTTOM: {
+            int &a = o.aspect[it == I_ASPECT_BOTTOM];
+            a = (a + aspect::k_ds + step) % aspect::k_ds, ch |= LAYOUT;
+            break;
+        }
         case I_LAYOUT:
             if (w.seats > 1) o.two_layout = (o.two_layout + k_two + step) % k_two;
             else o.layout = layouts::step_shown(o.layout, step, o.r3_layouts);
